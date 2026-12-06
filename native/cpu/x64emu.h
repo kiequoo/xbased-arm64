@@ -32,6 +32,10 @@ typedef struct NcX64Access {
 bool nc_x64_access(const void *ctx, uint64_t fault_addr, NcX64Access *a);
 /* The instruction nc_x64_access last decoded on this thread. */
 bool nc_x64_run(void *ctx, uint8_t data[16]);
+/* Whether the instruction at the CONTEXT's RIP only reads its memory operand
+ * at fault_addr: a string instruction's too (a copy's source, [rsi]), which
+ * nc_x64_access turns down. False if unsure. */
+bool nc_x64_fault_reads(const void *ctx, uint64_t fault_addr);
 
 /* A string instruction (MOVS, STOS, LODS; REP or not) at the CONTEXT's RIP
  * that touches fault_addr: run element by element through rd and wr (host

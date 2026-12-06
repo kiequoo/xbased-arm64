@@ -45,7 +45,8 @@ typedef struct HleShareSrc {
     volatile int64_t order;            /* the share's count when it came: the newest shows */
     uint32_t pid;
     uint32_t w, h;                     /* its images */
-    uint32_t vsync;                    /* 1 FIFO, 0 with tearing (VRR's below its range) */
+    uint32_t vsync;                    /* 1 FIFO, 0 with tearing (VRR's below its range), 2 adaptive:
+                                        * a timed picture that missed its vsync with tearing at once */
     uint8_t luid[8];                   /* its GPU's (VkPhysicalDeviceIDProperties) */
     uint32_t luid_valid;
     /* the frame's answer: its handles (in the frame's process), then made */

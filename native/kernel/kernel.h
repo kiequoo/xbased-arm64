@@ -7,8 +7,7 @@
  * which reaches the core as a system op; the kernel reads the arguments for
  * the export's calling convention, runs the implementation and returns to the
  * caller as `ret` would. Data exports are variables in the same area. Until
- * a function is implemented, a call to it stops the guest and reports it
- * (the frontier).
+ * a function is implemented, a call to it stops the guest and reports it.
  */
 #ifndef NATIVE_KERNEL_KERNEL_H
 #define NATIVE_KERNEL_KERNEL_H
@@ -341,6 +340,7 @@ uint32_t nc_pool_alloc(NcKernel *k, uint32_t size);
 void nc_pool_free(NcKernel *k, uint32_t va, uint32_t size);
 /* pool.c: the pool's pages with nothing in them back to RAM; bytes given. */
 uint32_t nc_pool_give_back(NcKernel *k);
+uint32_t nc_pool_spare_bytes(NcKernel *k);
 /* mm.c: physical memory held by contiguous allocations and by committed
  * virtual memory (bytes), and the number of contiguous blocks. */
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks);
@@ -354,12 +354,21 @@ void nc_paging_flush(NcKernel *k);
 /* A guest access to va faulted (from the host fault handler): true if the
  * title's page tables map it (now applied; the access can run again). */
 bool nc_paging_fault(NcKernel *k, uint32_t va);
+/* The page tables' self-map at 0xC0000000, read from the guest mapping (at start). */
+void nc_paging_init(NcKernel *k);
 /* " ret ret ...": up to six return addresses up the guest's EBP frames. */
 void nc_kernel_frame_chain(NcKernel *k, NcFrame *f, char *buf, size_t len);
 
 /* Allocates an object (OBJECT_HEADER + zeroed body) and returns the body VA. */
 /* ObfDereferenceObject: an object no one holds any more is freed (ob.c). */
 void nc_ob_dereference(NcKernel *k, uint32_t object);
+void nc_ob_reference(NcKernel *k, uint32_t object);
+/* A thread's slot freed (ps.c): its object goes if nothing holds it. */
+void nc_ob_thread_gone(NcKernel *k, uint32_t ethread);
+/* A mutant got an owner (ke.c). */
+void nc_ob_mutant_owned(uint32_t mutant);
+/* A savestate loaded: the objects made before it aren't known. */
+void nc_ob_forget(void);
 uint32_t nc_ob_create(NcKernel *k, enum NcObType type, uint32_t body_size);
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type);
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type);
@@ -409,6 +418,9 @@ NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority);
 /* After a state's load: a page over the stacks of threads from a state saved
  * before the FX save area (their frames sit nearer the top). */
 void nc_ps_old_stacks(NcKernel *k);
+/* RAM ran out: the pages over the stacks' tops given back (at least want bytes); what was freed */
+uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want);
+uint32_t nc_ps_over_bytes(NcKernel *k);
 
 /* Where a thread's frames begin: under its FX save area and TLS (its stack's
  * top in a state saved before the save area). */
@@ -457,8 +469,7 @@ void nc_kernel_set_video(int64_t flags, int av_pack);
  * 7 Korean, 8 Chinese (traditional), 9 Portuguese. Before the title starts;
  * any other value keeps the stored one. */
 void nc_kernel_set_language(int language);
-/* ... set for the game itself: kept on a disc whose folders seem to lack it
- * (otherwise such a disc plays in English) */
+/* ... set for the game itself (a console EEPROM made new doesn't take it) */
 void nc_kernel_set_language_fixed(bool fixed);
 /* ex.c: the console's audio setting (XC_AUDIO_FLAGS): stereo, or Dolby
  * Digital on (the games mix six channels). Before the title starts. */
@@ -468,11 +479,11 @@ void nc_kernel_set_audio(bool surround);
 void nc_kernel_set_pal60(bool on);
 
 /* The console's clock and time zone, before the title starts. ke.c: its
- * time at boot is the phone's (CLOCK_REALTIME) moved by offset_ms, the
- * distance the settings set it from the phone's (0: the phone's time); it
+ * time at boot is the computer's (CLOCK_REALTIME) moved by offset_ms, the
+ * distance the settings set it from the computer's (0: the computer's time); it
  * runs with the guest's time from there, and a savestate goes on from its
  * own. ex.c: the EEPROM's time zone, which XAPI's local time comes from: the
- * phone's offset from UTC, minutes east. */
+ * computer's offset from UTC, minutes east. */
 void nc_kernel_set_clock(int64_t offset_ms);
 void nc_kernel_set_time_zone(int minutes_east);
 void nc_kernel_apu_spin(NcKernel *k, NcFrame *f);
@@ -524,6 +535,8 @@ bool nc_kernel_launch_xbe(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t 
 /* After title_loaded on a relaunch: a contiguous page with page's contents
  * becomes LaunchDataPage. */
 void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAGE]);
+/* a boot from the disc: the launch data page the titles that need one get (ex.c) */
+void nc_kernel_disc_boot_page(NcKernel *k);
 uint32_t nc_mm_contig_alloc(NcKernel *k, uint32_t size);
 
 /* ke.c: time, dispatcher objects and waits. */
@@ -544,6 +557,7 @@ void nc_ke_wake(NcKernel *k, NcThread *t, uint32_t status);
 /* Whether a waiting thread waits on object (an object freed meanwhile:
  * ob.c release). */
 bool nc_ke_object_waited(NcKernel *k, uint32_t object);
+uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant);
 /* A timer object out of the timer queue before its memory goes (ob.c). */
 void nc_timer_forget(NcKernel *k, uint32_t timer);
 
@@ -576,7 +590,7 @@ unsigned nc_ke_held(uint64_t *out_ns, uint64_t *max_ns);
  * wait's deadline): later by the time the emulation was paused or held;
  * while the time stands still, as if it went on now. */
 uint64_t nc_ke_host_ns(uint64_t guest_ns);
-/* The activity paused or resumed (NativeCoreActivity): see nc_pause_set. */
+/* The front end paused or resumed the emulation: see nc_pause_set. */
 void nc_kernel_set_paused(NcKernel *k, bool on);
 #ifdef XBASED_DEVCTL
 /* (dev builds) the running thread's frame while the guest's CPU waits paused
@@ -675,15 +689,17 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+#ifdef XBASED_UWP
+/* the raw sectors' files (<hdd>/raw-partitionN.bin), kept open for the run,
+ * closed: before something else rewrites or removes them (a state's) */
+void nc_io_raw_forget(void);
+#endif
 /* A file on a hard disk partition ("\Device\Harddisk0\Partition2\xboxdash.xbe",
  * names matched as FATX does): its host path in out; false when the path
  * isn't on a partition or names no file. */
 bool nc_io_host_file(const char *xbox_path, char *out, size_t n);
 /* \??\D:, the directory the title was launched from (its XBE's). */
 void nc_io_set_launch_dir(const char *dir);
-/* Whether the disc has language folders, English's among them, and none for
- * XC_LANGUAGE lang next to it (Fable's Data\lang\English without Spanish). */
-bool nc_io_disc_lacks_language(const struct NcDisc *disc, int lang);
 /* Console timing: reads take the console's drives' time, their thread waiting
  * (io.c): mode 0 off, 1 a quarter of it, 2 all of it (devtime=). */
 void nc_io_set_device_time(int mode);
@@ -692,6 +708,8 @@ void nc_io_set_device_time(int mode);
 void nc_io_title_device_time(uint32_t title_id, const char *name);
 /* ... the mode a title gets by default (0: none of its own); name may be NULL */
 int nc_io_title_device_mode(uint32_t title_id, const char *name);
+/* Whether the title's disc is fast unless its own settings choose (io.c) */
+bool nc_io_title_disc_fast(uint32_t title_id);
 /* A file object's handle closed (ob.c). */
 void nc_io_close(NcKernel *k, uint32_t object);
 /* Completes the overlapped disc reads the reader thread finished (cheap when

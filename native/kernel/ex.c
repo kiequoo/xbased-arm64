@@ -28,7 +28,8 @@
 /* A block of a page or more takes whole pages of its own and gives them back
  * when freed, as the kernel's pool does (MiAllocatePoolPages): in the pool,
  * a large temporary buffer grew it for good, and that memory never went
- * back to the title (JSRF's stage loads ran out of RAM). */
+ * back to the title (JSRF's stage loads ran out of RAM). Its pages fill a
+ * hole (nc_vm_alloc_phys_block), not the top of the highest free run. */
 static uint32_t pool_alloc(NcKernel *k, uint32_t size)
 {
     if (size > k->vm->ram_size) {
@@ -36,9 +37,10 @@ static uint32_t pool_alloc(NcKernel *k, uint32_t size)
     }
     if (size + POOL_HDR > NC_PAGE) {
         const uint32_t len = nc_align_up(size + POOL_HDR, NC_PAGE);
-        const uint32_t pa = nc_vm_alloc_phys_high(k->vm, len);
+        const uint32_t pa = nc_vm_alloc_phys_block(k->vm, len);
         if (pa != UINT32_MAX) {
             const uint32_t p = NC_CONTIG_WINDOW | pa;
+            nc_vm_kpool(k->vm, pa, len);
             memset(nc_vm_host(k->vm, p), 0, len);
             nc_vm_wr32(k->vm, p, size);
             nc_vm_wr32(k->vm, p + 4, POOL_PAGES);
@@ -116,9 +118,14 @@ typedef struct NvSetting {
     uint16_t index, offset, size;
 } NvSetting;
 
+/* The time zone's settings where the chip has them (bias 0x64, standard and
+ * daylight names 0x68 / 0x6C, their dates 0x78 / 0x7C, their biases 0x88 /
+ * 0x8C), as the dashboard saves them (the user section whole, XC_MAX_OS) and
+ * XAPI reads them: XC_TZ_STD_DATE, STD_BIAS, DLT_NAME and DLT_DATE were at
+ * 0x6C, 0x78, 0x7C and 0x88, another setting's bytes. */
 static const NvSetting k_nv[] = {
-    {0x00, 0x64, 4}, {0x01, 0x68, 4},  {0x02, 0x6C, 4},  {0x03, 0x78, 4},  {0x04, 0x7C, 4},
-    {0x05, 0x88, 4}, {0x06, 0x8C, 4},  {0x07, 0x90, 4},  {0x08, 0x94, 4},  {0x09, 0x98, 4},
+    {0x00, 0x64, 4}, {0x01, 0x68, 4},  {0x02, 0x78, 4},  {0x03, 0x88, 4},  {0x04, 0x6C, 4},
+    {0x05, 0x7C, 4}, {0x06, 0x8C, 4},  {0x07, 0x90, 4},  {0x08, 0x94, 4},  {0x09, 0x98, 4},
     {0x0A, 0x9C, 4}, {0x0B, 0xA0, 4},  {0x0C, 0xA4, 4},  {0x0D, 0xA8, 4},  {0x0E, 0xAC, 4},
     {0x0F, 0xB0, 4}, {0x10, 0xB4, 4},  {0x11, 0xB8, 4},  {0x12, 0xBC, 4},
     {0x100, 0x34, 12}, {0x101, 0x40, 6}, {0x102, 0x48, 16}, {0x103, 0x58, 4}, {0x104, 0x2C, 4},
@@ -150,7 +157,7 @@ void nc_kernel_set_video(int64_t flags, int av_pack)
 }
 
 /* The app's language (nc_kernel_set_language); 0 keeps the stored one.
- * Fixed: the game's own setting, kept even on a disc that seems to lack it. */
+ * Fixed: the game's own setting, which a new EEPROM doesn't take. */
 static int g_language;
 static bool g_language_fixed;
 
@@ -178,12 +185,26 @@ void nc_kernel_set_audio(bool surround)
     g_audio_surround = surround;
 }
 
-/* The app's time zone (nc_kernel_set_time_zone): minutes east of UTC. */
+/* A time zone given (tz=, nc_kernel_set_time_zone): minutes east of UTC. */
 static int g_tz_minutes;
+static bool g_tz_given;
 
 void nc_kernel_set_time_zone(int minutes_east)
 {
     g_tz_minutes = minutes_east;
+    g_tz_given = true;
+}
+
+/* The computer's offset from UTC now (daylight saving in it), minutes east. */
+static int host_tz_minutes(void)
+{
+    const time_t now = time(NULL);
+    struct tm lt, gt;
+    if (!localtime_r(&now, &lt) || !gmtime_r(&now, &gt)) {
+        return 0;
+    }
+    const int days = lt.tm_year != gt.tm_year ? (lt.tm_year > gt.tm_year ? 1 : -1) : lt.tm_yday - gt.tm_yday;
+    return days * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
 }
 
 /* The Xbox EEPROM section checksum: ones' complement of the carry-folded sum. */
@@ -440,6 +461,17 @@ static bool title_pal50(uint32_t title_id)
     return title_id == 0x4D530004u;     /* Halo: Combat Evolved */
 }
 
+/* Titles whose own 16:9 mode shows less than their 4:3 one: the console's
+ * widescreen setting is off for them, and they draw their whole picture.
+ * Crash Tag Team Racing, told widescreen, draws everything 4/3 taller in
+ * the same 640 x 480 (the width kept): a sixth of the picture went off the
+ * top and the bottom, the menus' A and B prompts cut in half, the race
+ * zoomed in, nothing gained at the sides (#448). */
+static bool title_no_widescreen(uint32_t title_id)
+{
+    return title_id == 0x56550041u;     /* Crash Tag Team Racing */
+}
+
 static uint8_t *eeprom(NcKernel *k)
 {
     if (!g_eeprom_ready) {
@@ -502,6 +534,11 @@ static uint8_t *eeprom(NcKernel *k)
                        k->title_id);
             }
         }
+        if (title_no_widescreen(k->title_id) && (nc_rd32(g_eeprom + 0x94) & NC_VIDEO_WIDESCREEN)) {
+            nc_wr32(g_eeprom + 0x94, nc_rd32(g_eeprom + 0x94) & ~NC_VIDEO_WIDESCREEN);
+            nc_log("xbased-native", "ex: widescreen off for %08x: its own 16:9 shows less of its picture",
+                   k->title_id);
+        }
         if (g_language) {
             nc_wr32(g_eeprom + 0x90, (uint32_t)g_language);
         }
@@ -513,23 +550,6 @@ static uint8_t *eeprom(NcKernel *k)
          * Not what an EEPROM kept: one left at surround or mono by another
          * console played that way without a word in the settings. */
         nc_wr32(g_eeprom + 0x98, g_audio_surround ? 0x00010002u : 0);
-        /* A disc without the console's language plays in English, as a
-         * console set to it would have the title choose. Its files in
-         * English under the language's name (io.c's fallback) weren't
-         * enough: Fable checked its Spanish folder, found none, and went
-         * on with half of a language loaded until it crashed. */
-        /* A language set for the game itself is kept: the folders are a
-         * guess, and a disc may keep its languages some other way. */
-        const uint32_t lang = nc_rd32(g_eeprom + 0x90);
-        if (lang >= 2 && nc_io_disc_lacks_language(k->disc, (int)lang)) {
-            if (g_language_fixed) {
-                nc_log("xbased-native", "ex: the disc seems to lack the console's language (%u), kept: the game's own setting", lang);
-            } else {
-                nc_wr32(g_eeprom + 0x90, 1);
-                nc_log("xbased-native", "ex: the disc hasn't the console's language (%u): English (set the language in the "
-                                       "game's settings to keep it)", lang);
-            }
-        }
         /* A disc for North America and Japan both plays as a Japanese
          * console's when the language is Japanese, Korean or Chinese (a
          * console of those markets): Capcom Fighting Evolution's World disc
@@ -544,17 +564,29 @@ static uint8_t *eeprom(NcKernel *k)
             }
             nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang_now);
         }
-        /* And the time zone, the phone's: its offset from UTC now as the
-         * bias (UTC = local time + bias, minutes), without daylight saving
-         * rules of its own (no names, dates or standard / daylight biases). */
-        nc_wr32(g_eeprom + 0x64, (uint32_t)-g_tz_minutes);
-        memset(g_eeprom + 0x68, 0, 8);
-        memset(g_eeprom + 0x78, 0, 8);
-        memset(g_eeprom + 0x88, 0, 8);
+        /* And the time zone: the one the dashboard set, kept with its
+         * daylight saving rules, as the console keeps it. None set (a new
+         * EEPROM's zeros), or one given (tz=): the computer's offset from UTC
+         * now as the bias (UTC = local time + bias, minutes), without rules
+         * of its own (no names, dates or standard / daylight biases). Every
+         * run had the given one, and on a computer none was given: the
+         * clocks ran at UTC, and the dashboard's zone and daylight saving
+         * were gone at the next start (#499). */
+        bool tz_set = false;
+        for (unsigned i = 0x64; i < 0x90; i++) {
+            tz_set |= g_eeprom[i] != 0;
+        }
+        if (!tz_set || g_tz_given) {
+            nc_wr32(g_eeprom + 0x64, (uint32_t)-(g_tz_given ? g_tz_minutes : host_tz_minutes()));
+            memset(g_eeprom + 0x68, 0, 8);
+            memset(g_eeprom + 0x78, 0, 8);
+            memset(g_eeprom + 0x88, 0, 8);
+        }
         eeprom_seal();
         g_eeprom_ready = true;
-        nc_log("xbased-native", "ex: video flags %08x, AV pack %d, language %u, time zone bias %d min",
-               nc_rd32(g_eeprom + 0x94), g_av_pack, nc_rd32(g_eeprom + 0x90), (int32_t)nc_rd32(g_eeprom + 0x64));
+        nc_log("xbased-native", "ex: video flags %08x, AV pack %d, language %u, time zone bias %d min (%s)",
+               nc_rd32(g_eeprom + 0x94), g_av_pack, nc_rd32(g_eeprom + 0x90), (int32_t)nc_rd32(g_eeprom + 0x64),
+               g_tz_given ? "given" : tz_set ? "the dashboard's" : "the computer's");
         nc_log("xbased-native", "ex: console serial %.12s, MAC %02x:%02x:%02x:%02x:%02x:%02x%s", g_eeprom + 0x34,
                g_eeprom[0x40], g_eeprom[0x41], g_eeprom[0x42], g_eeprom[0x43], g_eeprom[0x44], g_eeprom[0x45],
                g_sec_plain ? " (an image from before: its section in the clear)" : "");
@@ -733,6 +765,24 @@ static uint64_t ObfDereferenceObject(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     nc_ob_dereference(k, a[0]);
     return 0;
+}
+
+/* ObfReferenceObject(Object): a reference the title drops with
+ * ObfDereferenceObject (the object stays until then) */
+static uint64_t ObfReferenceObject(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    nc_ob_reference(k, a[0]);
+    return 0;
+}
+
+/* ObReferenceObjectByPointer(Object, ObjectType) */
+static uint64_t ObReferenceObjectByPointer(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if (a[1] && nc_vm_rd32(k->vm, a[0] - 0x10 + 8) != a[1]) {
+        return NC_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    nc_ob_reference(k, a[0]);
+    return NC_STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------------- Dbg */
@@ -1096,6 +1146,38 @@ static bool dashboard_page(uint8_t *page, char *xbe, size_t n)
     return true;
 }
 
+/* Titles that read XGetLaunchInfo's launch type though the call didn't set
+ * it: with no launch data (a boot from the disc) it fails with
+ * ERROR_NOT_FOUND and leaves the variable as it was, so they go by whatever
+ * the stack held there. On the console that's what the kernel's own calls
+ * left; here the kernel doesn't run on the title's stack and it's a 0,
+ * LDT_TITLE. Midway Arcade Treasures 3 then takes the boot for its return
+ * from one of its games, reads Z:\mat3savesoft.dat (not there on a first
+ * boot) and copies from a null pointer: an unhandled access violation on its
+ * Loading screen (#476; xemu, on the console's kernel, hangs there now and
+ * then). For them a boot from the disc gets the dashboard's page
+ * (LDT_FROM_DASHBOARD, context 0), which they take as the plain boot it is. */
+#define LDT_FROM_DASHBOARD 2
+
+static bool title_disc_boot_page(uint32_t title_id)
+{
+    return title_id == 0x4D57002Du;     /* Midway Arcade Treasures 3 */
+}
+
+void nc_kernel_disc_boot_page(NcKernel *k)
+{
+    if (!title_disc_boot_page(k->title_id)) {
+        return;
+    }
+    static uint8_t page[NC_LAUNCH_PAGE];
+    memset(page, 0, sizeof(page));
+    nc_wr32(page, LDT_FROM_DASHBOARD);
+    nc_wr32(page + 4, k->title_id);
+    nc_kernel_launch_page_restore(k, page);
+    nc_log("xbased-native", "launch: the dashboard's launch data for title %08x (it reads the type unset)",
+           k->title_id);
+}
+
 void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAGE])
 {
     const uint32_t slot = data_va(k, "LaunchDataPage");
@@ -1110,8 +1192,8 @@ void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAG
 
 /* HalReturnToFirmware(Routine): 2 (ReturnFirmwareQuickReboot) with a launch
  * data page is XLaunchNewImage. The core can't reboot in place (its state
- * lives for one run), so the page goes to a file and the app starts the core
- * again (NativeCoreActivity), which boots the XBE the page names: on the
+ * lives for one run), so the page goes to a file and the front end starts
+ * the core again, which boots the XBE the page names: on the
  * disc, on the hard disk (when it's there), or the dashboard a title asked
  * a page of (dashboard_page). */
 static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
@@ -1389,6 +1471,8 @@ void nc_ex_register(NcKernel *k)
     nc_kernel_impl(k, "XeUnloadSection", XeUnloadSection);
     nc_kernel_impl(k, "ObReferenceObjectByHandle", ObReferenceObjectByHandle);
     nc_kernel_impl(k, "ObfDereferenceObject", ObfDereferenceObject);
+    nc_kernel_impl(k, "ObfReferenceObject", ObfReferenceObject);
+    nc_kernel_impl(k, "ObReferenceObjectByPointer", ObReferenceObjectByPointer);
     nc_kernel_impl(k, "DbgPrint", DbgPrint);
     nc_kernel_impl(k, "DbgBreakPoint", DbgBreakPoint);
     nc_kernel_impl(k, "AvGetSavedDataAddress", AvGetSavedDataAddress);

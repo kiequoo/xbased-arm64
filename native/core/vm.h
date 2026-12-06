@@ -19,6 +19,7 @@ extern "C" {
 #define NC_RAM_RETAIL    (64u << 20)
 #define NC_CONTIG_WINDOW 0x80000000u
 #define NC_GPU_WINDOW    0xF0000000u /* NV2A BAR1: another view of RAM */
+#define NC_GPU_APERTURE  (128u << 20) /* its size: 64 MiB of RAM shows twice */
 
 typedef struct NcVm {
     uint8_t *base;         /* host address of guest VA 0 */
@@ -33,7 +34,52 @@ typedef struct NcVm {
     uint32_t *rmap;        /* per physical page: the user VA mapping it (besides the window), or 0 */
     uint8_t *wp;           /* per physical page: dirty tracking's (NC_WP_*); 0 not tracked */
     uint8_t *pin;          /* per physical page: NC_PIN_KNOWN | lock count (nc_vm_pin) */
+    /* The hidden memory past RAM (nc_vm_shadow_open): its size, and the end
+     * of the physical addresses devices and the HLE take (ram_size until it
+     * is opened) */
+    uint32_t shadow_base, shadow_size;
+    uint32_t phys_end;
 } NcVm;
+
+/* The hidden memory's size past retail RAM: a contiguous block the console
+ * would have found room for goes there when only the kernel pool's pages
+ * stand in the way (mm.c contig_alloc); never seen otherwise. */
+#define NC_SHADOW_SIZE (64u << 20)
+/* ... at 192 MiB, its window at 0x8C000000: past what titles take for theirs.
+ * RalliSport Challenge 2 frees a block inside [its small-block heap's base,
+ * the base + its size in KiB shifted as bytes) as a heap block: 0x83FCB000 to
+ * 0x8BFCB000, harmless on the console where nothing is past 0x84000000; at
+ * 64 MiB its menu's hidden block was never freed and the next race ran out
+ * of memory. */
+#define NC_SHADOW_BASE (192u << 20)
+
+/* ... and the same memory again at its address in 27 bits, 64 MiB (window
+ * 0x84000000): no console has memory past 128 MiB, so the NV2A and titles
+ * hold RAM's addresses in 27 bits. Hitman 2 tags its heap's pointers with
+ * bit 27 (0x88000000 | the address's 27 bits) and takes the tag off before
+ * it uses one: its 44 MiB heap in the hidden memory (USA Rev 2, booted by
+ * its Play menu's relaunch with the menu's last frame kept) came back as
+ * 0x840F0000, where nothing was, and its textures' addresses (D3D's Data)
+ * are those 27 bits too. Every view of the hidden memory reaches it there
+ * as well: the guest's and, on Linux, the host's (vm->phys) once opened, the
+ * host's on Windows from the start (its views are made then). */
+static inline uint32_t nc_vm_shadow_mirror(const NcVm *vm)
+{
+    return vm->shadow_base & (NC_GPU_APERTURE - 1);
+}
+
+/* All the physical memory backed: RAM, the hidden memory past it. */
+static inline uint32_t nc_vm_backing(const NcVm *vm)
+{
+    return vm->shadow_size ? vm->shadow_base + vm->shadow_size : vm->ram_size;
+}
+
+/* page_used values: 1 used, NC_PAGE_POOL the kernel pool's (nc_vm_kpool),
+ * NC_MARK_FIRST.. the pages a hidden block holds (its own and the RAM it
+ * stands for), one value per block. A savestate keeps them (VM section). */
+#define NC_PAGE_POOL  2u
+#define NC_MARK_FIRST 0x10u
+#define NC_MARK_LAST  0x2Fu
 
 /* NcVm.wp: protected in every view, unwritten since; written since (a guest
  * store's fault opened only the view it came through: the others may still
@@ -89,6 +135,10 @@ extern void (*nc_vm_read_hook)(uint32_t va, uint32_t len);
 /* Physical [pa, pa + len) freed (nc_vm_free_phys): what the HLE keeps over it
  * goes (its images' guards). */
 extern void (*nc_vm_free_hook)(uint32_t pa, uint32_t len);
+/* No page of RAM is free: pages the console doesn't spend (the ones over
+ * the threads' stack tops, kernel/ps.c) go back, at least want bytes if
+ * there are; what was freed (0: none). */
+extern uint32_t (*nc_vm_short_hook)(NcVm *vm, uint32_t want);
 static inline void nc_vm_will_read(uint32_t va, uint32_t len)
 {
     if (nc_vm_read_hook && len) {
@@ -142,6 +192,32 @@ uint32_t nc_vm_alloc_phys_ex(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, u
 /* The kernel's own blocks of more than a page: the highest window that holds
  * them, below NC_TOP_RESERVE if they can. */
 uint32_t nc_vm_alloc_phys_high(NcVm *vm, uint32_t len);
+/* A kernel block that is freed again (a large pool block): the smallest free
+ * run that holds it, below the top reserve if it can, else as
+ * nc_vm_alloc_phys_high (virtual pages moved). UINT32_MAX: no room. */
+uint32_t nc_vm_alloc_phys_block(NcVm *vm, uint32_t len);
+
+/* The used pages of [pa, pa + len) are the kernel pool's (freed, they are no one's). */
+void nc_vm_kpool(NcVm *vm, uint32_t pa, uint32_t len);
+
+/* The hidden memory reachable (its views mapped, phys_end past it, the
+ * grow hooks told): once, at its first block or a state that has it. */
+bool nc_vm_shadow_open(NcVm *vm);
+extern void (*nc_vm_grow_hooks[4])(uint32_t phys_end);
+
+/* For a block no window of RAM holds: the window in [lo, hi) (hi 0: all of
+ * RAM) whose used pages can all move or are the kernel pool's, with free
+ * pages enough to stand for the block; its free pages, then the lowest
+ * others, marked `mark` for the block's size less the pool's pages in it.
+ * The window's start, or UINT32_MAX (nothing marked). */
+uint32_t nc_vm_hold_for_pool(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, uint32_t align, uint8_t mark,
+                             uint32_t *pool_pages);
+/* A block of the hidden memory, its pages marked `mark`; UINT32_MAX if none fits. */
+uint32_t nc_vm_shadow_alloc(NcVm *vm, uint32_t len, uint32_t align, uint8_t mark);
+/* Every page marked `mark` free again (a hidden block's and the RAM held for it). */
+void nc_vm_release_mark(NcVm *vm, uint8_t mark);
+/* A mark no page has (0: all taken). */
+uint8_t nc_vm_free_mark(const NcVm *vm);
 
 void nc_vm_free_phys(NcVm *vm, uint32_t pa, uint32_t len);
 

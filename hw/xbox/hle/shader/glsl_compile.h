@@ -17,10 +17,12 @@ typedef enum HleShaderStage {
     HLE_SHADER_VERTEX = 0,
     HLE_SHADER_FRAGMENT = 1,
     HLE_SHADER_COMPUTE = 2,
+#ifdef XBASED_DOZEN
+    HLE_SHADER_GEOMETRY = 3,
+#endif
 } HleShaderStage;
 
 void hle_glsl_init(void);
-void hle_glsl_finalize(void);
 /* Returns g_malloc'd SPIR-V words (free with g_free) or NULL; logs errors
  * with tag xbased-hle-glsl. */
 uint32_t *hle_glsl_compile(HleShaderStage stage, const char *src,

@@ -55,6 +55,7 @@ typedef struct Listing {
 
 static struct {
     bool games;                     /* adding to the library (else one file picked) */
+    bool pick_dir;                  /* a folder picked (X: the one open), not a file */
     char title[160];
     char exts[96];                  /* ";iso;chd;" (lower case), "" any */
     SDL_DialogFileCallback cb;
@@ -356,6 +357,7 @@ static bool is_dir(const char *p)
     return SDL_GetPathInfo(p, &pi) && pi.type == SDL_PATHTYPE_DIRECTORY;
 }
 
+#ifndef XBASED_UWP
 static void user_folder(SDL_Folder f, enum UiStr name, enum PlaceKind kind)
 {
     const char *p = SDL_GetUserFolder(f);
@@ -363,6 +365,7 @@ static void user_folder(SDL_Folder f, enum UiStr name, enum PlaceKind kind)
         place_add(p, T(name), NULL, kind, 1);
     }
 }
+#endif
 
 #ifdef _WIN32
 static void utf8_of(const wchar_t *w, char *out, int cap)
@@ -372,11 +375,93 @@ static void utf8_of(const wchar_t *w, char *out, int cap)
     }
 }
 
+#ifdef XBASED_UWP
+/* a drive looked at: whether a look inside reaches it (the broker's,
+ * uwp_fs.c) and its volume, if the app is told */
+typedef struct Probe {
+    int d;
+    DWORD err;
+    bool vol;
+    wchar_t label[MAX_PATH + 1], fs[MAX_PATH + 1];
+} Probe;
+
+static int SDLCALL probe_drive(void *arg)
+{
+    Probe *p = arg;
+    const wchar_t pat[5] = {(wchar_t)('A' + p->d), ':', '\\', '*', 0};
+    const wchar_t root[4] = {(wchar_t)('A' + p->d), ':', '\\', 0};
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    p->err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        FindClose(h);
+    }
+    if (p->err == ERROR_FILE_NOT_FOUND || p->err == ERROR_NO_MORE_FILES) {
+        p->err = 0;     /* an empty drive */
+    }
+    p->vol = !p->err && GetVolumeInformationW(root, p->label, MAX_PATH, NULL, NULL, NULL, p->fs, MAX_PATH);
+    return 0;
+}
+
+static Probe g_probes[26];
+static DWORD g_probed;          /* the drives looked at */
+static SDL_Thread *g_warm;
+
+/* the drives of mask not looked at yet, looked at (together) */
+static void probe_new(DWORD mask)
+{
+    SDL_Thread *th[26] = {0};
+    for (int d = 0; d < 26; d++) {
+        if ((mask & (1u << d)) && !(g_probed & (1u << d))) {
+            g_probes[d].d = d;
+            g_probes[d].err = ERROR_PATH_NOT_FOUND;
+            g_probes[d].vol = false;
+            th[d] = SDL_CreateThread(probe_drive, "drive", &g_probes[d]);
+            if (!th[d]) {
+                probe_drive(&g_probes[d]);
+            }
+        }
+    }
+    for (int d = 0; d < 26; d++) {
+        if (th[d]) {
+            SDL_WaitThread(th[d], NULL);
+        }
+    }
+    g_probed |= mask;
+}
+
+static int SDLCALL warm_thread(void *arg)
+{
+    (void)arg;
+    probe_new(GetLogicalDrives());
+    return 0;
+}
+
+void dash_browse_warm(void)
+{
+    if (!g_warm && !g_probed) {
+        g_warm = SDL_CreateThread(warm_thread, "drives", NULL);
+    }
+}
+#endif
+
 static void drives(void)
 {
     /* no "insert a disc" box for an empty drive */
     const UINT was = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
     const DWORD mask = GetLogicalDrives();
+#ifdef XBASED_UWP
+    /* each drive looked at once a run (the Xbox's own partitions don't open
+     * later, a drive plugged in comes with a letter of its own), on threads of
+     * their own: the broker takes a fifth of a second for one, and the Xbox
+     * names some twenty. The dashboard starts it (dash_browse_warm). */
+    if (g_warm) {
+        SDL_WaitThread(g_warm, NULL);
+        g_warm = NULL;
+    }
+    probe_new(mask);
+    const Probe *probes = g_probes;
+#endif
     for (int d = 0; d < 26; d++) {
         if (!(mask & (1u << d))) {
             continue;
@@ -398,7 +483,33 @@ static void drives(void)
         char label[128] = "", fs[32] = "", name[180], sub[160] = "";
         wchar_t wl[MAX_PATH + 1] = {0}, wf[MAX_PATH + 1] = {0};
         bool ready = true;
+#ifdef XBASED_UWP
+        /* the Xbox names its own partitions too, which no app opens: the
+         * drives a look inside reaches alone (probe_drive); the USB drive's
+         * volume isn't told to an app, so it's named by its kind */
+        const Probe *pr = &probes[d];
+        if (pr->err) {
+            continue;
+        }
+        if (!pr->vol) {
+            snprintf(name, sizeof(name), "%s (%c:)", T(S_BR_REMOVABLE), 'A' + d);
+            place_add(path, name, NULL, PK_REMOVABLE, 2);
+            continue;
+        }
+        utf8_of(pr->label, label, sizeof(label));
+        utf8_of(pr->fs, fs, sizeof(fs));
+        ULARGE_INTEGER fr, tot;
+        if (GetDiskFreeSpaceExW(root, &fr, &tot, NULL)) {
+            space_line(sub, sizeof(sub), fs, fr.QuadPart, tot.QuadPart);
+        } else {
+            snprintf(sub, sizeof(sub), "%s", fs);
+        }
+        snprintf(name, sizeof(name), "%s (%c:)", label[0] ? label : T(kname), 'A' + d);
+        place_add(path, name, sub, kind, 2);
+        continue;
+#endif
         if (kind == PK_NETWORK) {
+#ifndef XBASED_UWP
             /* the share's name; its volume isn't asked (a share gone away hangs) */
             wchar_t rn[MAX_PATH] = {0};
             DWORD len = MAX_PATH;
@@ -406,6 +517,7 @@ static void drives(void)
             if (WNetGetConnectionW(local, rn, &len) == NO_ERROR) {
                 utf8_of(rn, sub, sizeof(sub));
             }
+#endif
         } else if (GetVolumeInformationW(root, wl, MAX_PATH, NULL, NULL, NULL, wf, MAX_PATH)) {
             utf8_of(wl, label, sizeof(label));
             utf8_of(wf, fs, sizeof(fs));
@@ -524,6 +636,11 @@ static void places_load(void)
     for (int i = 0; i < nd; i++) {
         place_add(v[i], NULL, v[i], PK_LIBRARY, 0);
     }
+#ifdef XBASED_UWP
+    /* the Xbox: its drives alone (the USB drive's games), no user's folders
+     * nor a system picker there */
+    drives();
+#else
     user_folder(SDL_FOLDER_HOME, S_BR_HOME, PK_HOME);
     user_folder(SDL_FOLDER_DESKTOP, S_BR_DESKTOP, PK_FOLDER);
     user_folder(SDL_FOLDER_DOCUMENTS, S_BR_DOCUMENTS, PK_FOLDER);
@@ -532,6 +649,7 @@ static void places_load(void)
     /* the system's own picker: a network path (\\server\share) the places
      * don't list, typed or browsed there (#211) */
     place_add("::system", T(S_BR_SYSTEM), T(S_BR_SYSTEM_SUB), PK_SYSTEM, 3);
+#endif
 }
 
 /* ------------------------------------------------------------ the system's picker */
@@ -570,8 +688,8 @@ static void sys_pick(void)
     }
     SDL_Window *w = SDL_GetKeyboardFocus();
     const char *start_at = B.cwd[0] ? B.cwd : NULL;
-    if (B.games) {
-        /* a folder: the library's (or a game's own, extracted) */
+    if (B.games || B.pick_dir) {
+        /* a folder: the library's (or a game's own, extracted), or the one asked for */
         SDL_ShowOpenFolderDialog(sys_done, NULL, w, start_at, false);
     } else {
         static char pattern[96];
@@ -593,6 +711,7 @@ static bool has_default_xbe(const char *dir)
 }
 
 static void choose_file(const char *path);
+static void choose_dir(const char *path);
 static void open_dir(const char *path, const char *reselect);
 
 /* what the system's picker chose, on the screen's frame */
@@ -611,7 +730,9 @@ static void sys_poll(void)
         return;
     }
     tidy(p);
-    if (!B.games) {
+    if (B.pick_dir) {
+        choose_dir(p);
+    } else if (!B.games) {
         choose_file(p);
     } else if (has_default_xbe(p)) {
         add_file(p);        /* an extracted game: the folder is the disc */
@@ -632,6 +753,8 @@ typedef struct Job {
     int n, cap;
 } Job;
 
+#ifdef XBASED_UWP
+#ifndef _WIN32
 static SDL_EnumerationResult SDLCALL collect(void *ud, const char *dir, const char *name)
 {
     Job *j = ud;
@@ -647,6 +770,24 @@ static SDL_EnumerationResult SDLCALL collect(void *ud, const char *dir, const ch
     j->names[j->n++] = SDL_strdup(name);
     return SDL_ENUM_CONTINUE;
 }
+#endif
+#else
+static SDL_EnumerationResult SDLCALL collect(void *ud, const char *dir, const char *name)
+{
+    Job *j = ud;
+    (void)dir;
+    if (j->n == j->cap) {
+        j->cap = j->cap ? j->cap * 2 : 256;
+        char **nn = realloc(j->names, sizeof(*nn) * (size_t)j->cap);
+        if (!nn) {
+            return SDL_ENUM_FAILURE;
+        }
+        j->names = nn;
+    }
+    j->names[j->n++] = SDL_strdup(name);
+    return SDL_ENUM_CONTINUE;
+}
+#endif
 
 static int cmp_entry(const void *a, const void *b)
 {
@@ -657,6 +798,20 @@ static int cmp_entry(const void *a, const void *b)
     return SDL_strcasecmp(x->name, y->name);
 }
 
+#ifdef XBASED_UWP
+/* Windows' own on any disk (a USB stick, a Windows drive from Linux) */
+static bool hidden_name(const char *name)
+{
+    return name[0] == '$' || !SDL_strcasecmp(name, "System Volume Information");
+}
+
+#ifndef _WIN32
+static bool hidden(const char *name)
+{
+    return hidden_name(name) || name[0] == '.' || !strcmp(name, "lost+found");
+}
+#endif
+#else
 static bool hidden(const char *path, const char *name)
 {
     /* Windows' own on any disk (a USB stick, a Windows drive from Linux) */
@@ -675,6 +830,7 @@ static bool hidden(const char *path, const char *name)
     return name[0] == '.' || !strcmp(name, "lost+found");
 #endif
 }
+#endif
 
 static void listing_free(Listing *l)
 {
@@ -685,6 +841,89 @@ static void listing_free(Listing *l)
     memset(l, 0, sizeof(*l));
 }
 
+#ifdef XBASED_UWP
+#ifdef _WIN32
+/* a folder's entries, their kind and size as the find tells them: no look at
+ * each one after (on the Xbox each is the broker's, a fifth of a second) */
+static bool read_find(const char *path, Listing *l)
+{
+    wchar_t w[PATH_MAX_B + 4];
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, w, PATH_MAX_B);
+    if (n <= 0) {
+        return false;
+    }
+    n--;
+    if (n && w[n - 1] != '\\' && w[n - 1] != '/') {
+        w[n++] = '\\';
+    }
+    w[n++] = '*';
+    w[n] = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(w, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    }
+    int cap = 0;
+    do {
+        const DWORD a = fd.dwFileAttributes;
+        char name[MAX_PATH * 4];
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..") ||
+            !WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof(name), NULL, NULL) ||
+            hidden_name(name) || (a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) ||
+            (!(a & FILE_ATTRIBUTE_DIRECTORY) && (a & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_DEVICE)))) {
+            continue;
+        }
+        if (l->n == cap) {
+            cap = cap ? cap * 2 : 256;
+            Entry *e = realloc(l->e, sizeof(*e) * (size_t)cap);
+            if (!e) {
+                break;
+            }
+            l->e = e;
+        }
+        Entry *e = &l->e[l->n];
+        memset(e, 0, sizeof(*e));
+        e->name = SDL_strdup(name);
+        if (!e->name) {
+            break;
+        }
+        e->dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        e->size = e->dir ? 0 : ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        l->n++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return true;
+}
+#endif
+
+static int SDLCALL read_thread(void *arg)
+{
+    Job *j = arg;
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    Listing l = {0};
+    l.failed = !read_find(j->path, &l);
+#else
+    Listing l = {0};
+    l.failed = !SDL_EnumerateDirectory(j->path, collect, j);
+    l.e = calloc((size_t)(j->n ? j->n : 1), sizeof(Entry));
+    for (int i = 0; l.e && i < j->n; i++) {
+        char p[PATH_MAX_B * 2];
+        join(p, sizeof(p), j->path, j->names[i]);
+        SDL_PathInfo pi;
+        if (hidden(j->names[i]) || !SDL_GetPathInfo(p, &pi) ||
+            (pi.type != SDL_PATHTYPE_DIRECTORY && pi.type != SDL_PATHTYPE_FILE)) {
+            SDL_free(j->names[i]);
+            continue;
+        }
+        Entry *e = &l.e[l.n++];
+        e->name = j->names[i];
+        e->dir = pi.type == SDL_PATHTYPE_DIRECTORY;
+        e->size = pi.size;
+    }
+    free(j->names);
+#endif
+#else
 static int SDLCALL read_thread(void *arg)
 {
     Job *j = arg;
@@ -709,6 +948,7 @@ static int SDLCALL read_thread(void *arg)
         e->size = pi.size;
     }
     free(j->names);
+#endif
     if (l.e) {
         qsort(l.e, (size_t)l.n, sizeof(Entry), cmp_entry);
     }
@@ -813,6 +1053,7 @@ static void start(const char *title, const char *exts, bool games, SDL_DialogFil
         }
     }
     B.games = games;
+    B.pick_dir = false;
     B.cb = cb;
     B.ud = ud;
     B.all = false;
@@ -837,6 +1078,13 @@ void dash_browse_games(void)
 void dash_browse_file(const char *title, const char *exts, SDL_DialogFileCallback cb, void *ud)
 {
     start(title, exts, false, cb, ud);
+}
+
+/* A folder picked: X takes the one open (the custom soundtracks' songs) */
+void dash_browse_folder(const char *title, SDL_DialogFileCallback cb, void *ud)
+{
+    start(title, "", false, cb, ud);
+    B.pick_dir = true;
 }
 
 /* ------------------------------------------------------------ drawing */
@@ -988,6 +1236,17 @@ static void go_up(void)
     open_dir(up, up[0] ? from : NULL);
 }
 
+static void choose_dir(const char *path)
+{
+    SDL_DialogFileCallback cb = B.cb;
+    void *ud = B.ud;
+    dash_pop();
+    if (cb) {
+        const char *list[2] = {path, NULL};
+        cb(ud, list, 0);
+    }
+}
+
 static void choose_file(const char *path)
 {
     if (B.games) {
@@ -1021,8 +1280,9 @@ void scr_browse(void)
     const float prow = 58, frow = 54;
 
     /* the bar over the folder: its name, and adding it */
-    const bool can_add_dir = B.games && B.cwd[0];
-    const bool dir_in = can_add_dir && in_library(B.cwd, true);
+    const bool can_add_dir = (B.games || B.pick_dir) && B.cwd[0];
+    const bool dir_in = B.games && can_add_dir && in_library(B.cwd, true);
+    const char *add_this = B.pick_dir ? T(S_BR_USE_THIS) : T(S_BR_ADD_THIS);
     float bx = 0, bw = 0;
     {
         const char *name = B.cwd[0] ? base_name(B.cwd) : T(S_BR_PLACES);
@@ -1030,7 +1290,7 @@ void scr_browse(void)
         if (dir_in) {
             ui_text(fx + fw, 140, T(S_BR_IN_LIBRARY), 22, UI_FONT_REGULAR, UI_GREEN, UI_ALIGN_RIGHT);
         } else if (can_add_dir) {
-            const char *t = T(S_BR_ADD_THIS);
+            const char *t = add_this;
             bw = ui_text_width(t, 22, UI_FONT_BOLD) + 74;
             bx = fx + fw - bw;
             const bool over = in.mx >= bx && in.mx < bx + bw && in.my >= 128 && in.my < 172;
@@ -1215,6 +1475,10 @@ void scr_browse(void)
         B.focus = 1;
     }
     if (in.x && can_add_dir && !B.loading) {
+        if (B.pick_dir) {
+            choose_dir(B.cwd);
+            return;
+        }
         add_folder(B.cwd);
     }
     if (in.y && B.exts[0]) {
@@ -1238,6 +1502,6 @@ void scr_browse(void)
     } else {
         a = T(S_BR_OPEN);
     }
-    draw_hints(a, T(S_BACK), can_add_dir && !dir_in ? T(S_BR_ADD_THIS) : NULL,
+    draw_hints(a, T(S_BACK), can_add_dir && !dir_in ? add_this : NULL,
                B.exts[0] ? (B.all ? T(S_BR_FEWER_FILES) : T(S_BR_ALL_FILES)) : NULL);
 }

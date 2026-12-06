@@ -26,7 +26,7 @@ typedef struct Buf {
     bool overflow;
 } Buf;
 
-static void put(Buf *b, const char *fmt, ...)
+static __attribute__((format(printf, 2, 3))) void put(Buf *b, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -95,12 +95,13 @@ static void op_expr(Buf *b, const Nv2aVshOperation *o)
     case NV2AOP_MAD:
         put(b, "(mulz("); I(0); put(b, ", "); I(1); put(b, ") + "); I(2); put(b, ")");
         break;
-    case NV2AOP_DP3: put(b, "vec4(dot(("); I(0); put(b, ").xyz, ("); I(1); put(b, ").xyz))");
+    /* the dot products rounded once (ff.h HLE_NVDOT_GLSL) */
+    case NV2AOP_DP3: put(b, "vec4(nvdot(vec4(("); I(0); put(b, ").xyz, 0.0), vec4(("); I(1);
+        put(b, ").xyz, 0.0)))");
         break;
-    case NV2AOP_DP4: put(b, "vec4(dot("); I(0); put(b, ", "); I(1); put(b, "))"); break;
+    case NV2AOP_DP4: put(b, "vec4(nvdot("); I(0); put(b, ", "); I(1); put(b, "))"); break;
     case NV2AOP_DPH:
-        put(b, "vec4(dot(("); I(0); put(b, ").xyz, ("); I(1); put(b, ").xyz) + ("); I(1);
-        put(b, ").w)");
+        put(b, "vec4(nvdot(vec4(("); I(0); put(b, ").xyz, 1.0), "); I(1); put(b, "))");
         break;
     case NV2AOP_DST:
         put(b, "dst4("); I(0); put(b, ", "); I(1); put(b, ")");
@@ -163,6 +164,7 @@ static void out_write(Buf *b, const Nv2aVshOutput *o, const char *val, bool *fog
 }
 
 static const char k_lib[] =
+    HLE_NVDOT_GLSL
     "vec4 mulz(vec4 a, vec4 b) {\n"
     "  vec4 r = a * b;\n"
     "  vec4 z = vec4(equal(a, vec4(0.0))) + vec4(equal(b, vec4(0.0)));\n"
@@ -220,12 +222,12 @@ static void head(Buf *bp, const HleVshKey *k)
             "layout(location = 5) out vec4 vTex3;\n"
             "layout(location = 6) out float vFog;\n"
             "layout(location = 7) %sout vec4 vBack0;\n"
-            "layout(location = 8) %sout vec4 vBack1;\n", interp, interp, interp, interp);
+            "layout(location = 8) %sout vec4 vBack1;\n" HLE_SNAP_OUT_GLSL, interp, interp, interp, interp);
     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
         put(&b, "layout(location = 9) out float vW;\n");
     }
     put(&b, "%s", k_lib);
-    put(&b, "void main() {\n");
+    put(&b, "void main() {\n  vSnap = vec4(0.0);\n");
     for (unsigned i = 0; i < 16; i++) {
         if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
             /* fetched as two 16-bit halves: the dword is often only 2-byte aligned */
@@ -265,13 +267,324 @@ static void head(Buf *bp, const HleVshKey *k)
     *bp = b;
 }
 
-static void tail(Buf *b, const HleVshKey *k, bool fogw);
+static void tail(Buf *b, const HleVshKey *k, bool fogw, bool carry, bool points);
 
-size_t hle_vsh_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *k,
+/* the operands an operation reads, as op_expr turns them into GLSL */
+static unsigned op_inputs(const Nv2aVshOperation *o)
+{
+    switch (o->opcode) {
+    case NV2AOP_MOV: case NV2AOP_ARL: case NV2AOP_RCP: case NV2AOP_RCC: case NV2AOP_RSQ:
+    case NV2AOP_EXP: case NV2AOP_LOG: case NV2AOP_LIT:
+        return 1;
+    case NV2AOP_MUL: case NV2AOP_ADD: case NV2AOP_DP3: case NV2AOP_DP4: case NV2AOP_DPH:
+    case NV2AOP_DST: case NV2AOP_MIN: case NV2AOP_MAX: case NV2AOP_SLT: case NV2AOP_SGE:
+        return 2;
+    case NV2AOP_MAD:
+        return 3;
+    default:
+        return 0;
+    }
+}
+
+static void use_op(const Nv2aVshOperation *o, HleVshUse *u, bool *any)
+{
+    for (unsigned n = op_inputs(o), i = 0; i < n; i++) {
+        const Nv2aVshInput *in = &o->inputs[i];
+        if (in->type == NV2ART_CONTEXT) {
+            if (in->is_relative) {
+                u->rel = true;
+                continue;
+            }
+            const uint8_t ix = (uint8_t)(in->index % 192);  /* as in_str names it */
+            if (!*any) {
+                u->lo = u->hi = ix;
+                *any = true;
+            } else {
+                u->lo = ix < u->lo ? ix : u->lo;
+                u->hi = ix > u->hi ? ix : u->hi;
+            }
+        } else if (in->type == NV2ART_INPUT) {
+            u->inputs |= (uint16_t)(1u << (in->index & 15));
+        }
+    }
+}
+
+static bool identity_swz(const Nv2aVshInput *in)
+{
+    return in->swizzle[0] == NV2ASW_X && in->swizzle[1] == NV2ASW_Y && in->swizzle[2] == NV2ASW_Z &&
+           in->swizzle[3] == NV2ASW_W && !in->is_negated && !in->is_relative;
+}
+
+/* What a register component holds, as far as the position's w goes: the
+ * DP4 of v0 with constant dp4 (-1 none), else what it depends on
+ * (HLE_VSH_WDEP_*: 0 the constants alone). */
+typedef struct WKind {
+    uint8_t dep;
+    int16_t dp4;
+} WKind;
+
+static const WKind k_wmore = { HLE_VSH_WDEP_MORE, -1 };
+
+/* component c (x..w, the swizzle's pick) of input in; as an operand
+ * (keep_dp4 false) a DP4's value counts as the vertex data it reads */
+static WKind wk_in(const Nv2aVshInput *in, unsigned c, const WKind (*t)[4], bool keep_dp4)
+{
+    const unsigned s = in->swizzle[c] & 3;
+    switch (in->type) {
+    case NV2ART_CONTEXT:
+        return (WKind){ 0, -1 };
+    case NV2ART_INPUT:
+        return (WKind){ in->index == 0 && s == NV2ASW_W ? HLE_VSH_WDEP_V0W : HLE_VSH_WDEP_MORE, -1 };
+    case NV2ART_TEMPORARY:
+        if (in->index <= 12) {
+            const WKind k = t[in->index][s];
+            return k.dp4 >= 0 && !keep_dp4 ? (WKind){ HLE_VSH_WDEP_V0W | HLE_VSH_WDEP_MORE, -1 } : k;
+        }
+        return k_wmore;
+    default:
+        return k_wmore;
+    }
+}
+
+static void wk_or(WKind *r, WKind k)
+{
+    r->dep |= k.dep;
+}
+
+/* What operation o leaves in component c of what it writes */
+static WKind wk_op(const Nv2aVshOperation *o, unsigned c, const WKind (*t)[4])
+{
+    const Nv2aVshInput *a = &o->inputs[0], *b = &o->inputs[1];
+    WKind r = { 0, -1 };
+    switch (o->opcode) {
+    case NV2AOP_MOV:
+        return wk_in(a, c, t, true);
+    case NV2AOP_DP4: {
+        const Nv2aVshInput *p = a->type == NV2ART_CONTEXT ? b : a, *q = a->type == NV2ART_CONTEXT ? a : b;
+        if (p->type == NV2ART_INPUT && p->index == 0 && identity_swz(p) && q->type == NV2ART_CONTEXT &&
+            identity_swz(q)) {
+            return (WKind){ 0, (int16_t)(q->index % 192) };
+        }
+        for (unsigned i = 0; i < 4; i++) {
+            wk_or(&r, wk_in(a, i, t, false));
+            wk_or(&r, wk_in(b, i, t, false));
+        }
+        return r;
+    }
+    case NV2AOP_DP3: case NV2AOP_DPH:
+        for (unsigned i = 0; i < 3; i++) {
+            wk_or(&r, wk_in(a, i, t, false));
+            wk_or(&r, wk_in(b, i, t, false));
+        }
+        if (o->opcode == NV2AOP_DPH) {
+            wk_or(&r, wk_in(b, 3, t, false));
+        }
+        return r;
+    case NV2AOP_MUL: case NV2AOP_ADD: case NV2AOP_MIN: case NV2AOP_MAX: case NV2AOP_SLT: case NV2AOP_SGE:
+        wk_or(&r, wk_in(a, c, t, false));
+        wk_or(&r, wk_in(b, c, t, false));
+        return r;
+    case NV2AOP_MAD:
+        wk_or(&r, wk_in(a, c, t, false));
+        wk_or(&r, wk_in(b, c, t, false));
+        wk_or(&r, wk_in(&o->inputs[2], c, t, false));
+        return r;
+    case NV2AOP_RCP: case NV2AOP_RCC: case NV2AOP_RSQ: case NV2AOP_EXP: case NV2AOP_LOG:
+        return (WKind){ wk_in(a, 0, t, false).dep, -1 };   /* a scalar: the operand's first pick */
+    default:
+        return k_wmore;
+    }
+}
+
+static void wk_write(const Nv2aVshOperation *o, const WKind *v, WKind (*t)[4])
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const Nv2aVshOutput *out = &o->outputs[i];
+        unsigned r;
+        if (out->type == NV2ART_TEMPORARY && out->index <= 12) {
+            r = out->index;
+        } else if (out->type == NV2ART_OUTPUT && (out->index & 15) == 0) {
+            r = 12;                         /* oPos, which R12 reads back */
+        } else {
+            continue;
+        }
+        for (unsigned c = 0; c < 4; c++) {
+            if (out->writemask & (8u >> c)) {   /* x 8, y 4, z 2, w 1 */
+                t[r][c] = v[c];
+            }
+        }
+    }
+}
+
+/* What a register component holds, as far as the depth goes: a product with
+ * c[58].z (0 when the viewport's z scale is), that plus c[59].z (then
+ * c[59].z itself), or anything else */
+enum { ZK_OTHER, ZK_Z58, ZK_C59 };
+
+static uint8_t zk_in(const Nv2aVshInput *in, unsigned c, const uint8_t (*t)[4])
+{
+    const unsigned s = in->swizzle[c] & 3;
+    if (in->type == NV2ART_CONTEXT && !in->is_relative && s == 2) {
+        return in->index == 58 ? ZK_Z58 : in->index == 59 && !in->is_negated ? ZK_C59 : ZK_OTHER;
+    }
+    if (in->type == NV2ART_TEMPORARY && in->index <= 12 && !in->is_negated) {
+        return t[in->index][s];
+    }
+    if (in->type == NV2ART_TEMPORARY && in->index <= 12) {
+        return t[in->index][s] == ZK_Z58 ? ZK_Z58 : ZK_OTHER;     /* (-0 is 0) */
+    }
+    return ZK_OTHER;
+}
+
+static uint8_t zk_op(const Nv2aVshOperation *o, unsigned c, const uint8_t (*t)[4])
+{
+    const uint8_t a = zk_in(&o->inputs[0], c, t), b = zk_in(&o->inputs[1], c, t);
+    switch (o->opcode) {
+    case NV2AOP_MOV:
+        return a;
+    case NV2AOP_MUL:
+        return a == ZK_Z58 || b == ZK_Z58 ? ZK_Z58 : ZK_OTHER;
+    case NV2AOP_MAD: {
+        const uint8_t k = zk_in(&o->inputs[2], c, t);
+        return a == ZK_Z58 || b == ZK_Z58 ? (k == ZK_C59 || k == ZK_Z58 ? k : ZK_OTHER) : ZK_OTHER;
+    }
+    case NV2AOP_ADD:
+        return a == ZK_Z58 ? (b == ZK_C59 || b == ZK_Z58 ? b : ZK_OTHER) :
+               b == ZK_Z58 && a == ZK_C59 ? ZK_C59 : ZK_OTHER;
+    default:
+        return ZK_OTHER;
+    }
+}
+
+static void zk_write(const Nv2aVshOperation *o, const uint8_t *v, uint8_t (*t)[4])
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const Nv2aVshOutput *out = &o->outputs[i];
+        unsigned r;
+        if (out->type == NV2ART_TEMPORARY && out->index <= 12) {
+            r = out->index;
+        } else if (out->type == NV2ART_OUTPUT && (out->index & 15) == 0) {
+            r = 12;
+        } else {
+            continue;
+        }
+        for (unsigned c = 0; c < 4; c++) {
+            if (out->writemask & (8u >> c)) {
+                t[r][c] = v[c];
+            }
+        }
+    }
+}
+
+/* A register component that holds a constant's component moved there as it
+ * is (MOV, by either unit, directly or through registers): 4 * the constant
+ * + the component, -1 anything else */
+static int16_t zs_op(const Nv2aVshOperation *o, unsigned c, const int16_t (*t)[4])
+{
+    const Nv2aVshInput *in = &o->inputs[0];
+    const unsigned s = in->swizzle[c] & 3;
+    if (o->opcode != NV2AOP_MOV || in->is_negated) {
+        return -1;
+    }
+    if (in->type == NV2ART_CONTEXT && !in->is_relative && in->index < HLE_VSH_CONSTANTS) {
+        return (int16_t)(in->index * 4 + s);
+    }
+    if (in->type == NV2ART_TEMPORARY && in->index <= 12) {
+        return t[in->index][s];
+    }
+    return -1;
+}
+
+static void zs_write(const Nv2aVshOperation *o, const int16_t *v, int16_t (*t)[4])
+{
+    for (unsigned i = 0; i < 2; i++) {
+        const Nv2aVshOutput *out = &o->outputs[i];
+        unsigned r;
+        if (out->type == NV2ART_TEMPORARY && out->index <= 12) {
+            r = out->index;
+        } else if (out->type == NV2ART_OUTPUT && (out->index & 15) == 0) {
+            r = 12;
+        } else {
+            continue;
+        }
+        for (unsigned c = 0; c < 4; c++) {
+            if (out->writemask & (8u >> c)) {
+                t[r][c] = v[c];
+            }
+        }
+    }
+}
+
+bool hle_vsh_uses(const uint32_t *tokens, unsigned nslots, HleVshUse *u)
+{
+    bool any = false;
+    u->lo = 1;      /* no constant named: an empty range */
+    u->hi = 0;
+    u->rel = false;
+    u->inputs = 0;
+    u->wpos = -1;
+    u->wdep = HLE_VSH_WDEP_MORE;
+    u->zvp = false;
+    u->zc = -1;
+    WKind t[13][4];
+    uint8_t zt[13][4];
+    int16_t zs[13][4];
+    for (unsigned i = 0; i < 13; i++) {
+        for (unsigned c = 0; c < 4; c++) {
+            t[i][c] = (WKind){ 0, -1 };     /* registers start at 0, oPos at (0, 0, 0, 1) */
+            zt[i][c] = ZK_OTHER;
+            zs[i][c] = -1;
+        }
+    }
+    for (unsigned s = 0; s < nslots && s < HLE_VSH_MAX_SLOTS; s++) {
+        Nv2aVshStep st;
+        memset(&st, 0, sizeof(st));
+        if (nv2a_vsh_parse_step(&st, tokens + 4 * s) != NV2AVPR_SUCCESS) {
+            return false;
+        }
+        /* both operations read before either writes */
+        WKind wm[4], wi[4];
+        uint8_t zm[4], zi[4];
+        int16_t sm[4], si[4];
+        for (unsigned c = 0; c < 4; c++) {
+            wm[c] = st.mac.opcode != NV2AOP_NOP ? wk_op(&st.mac, c, (const WKind (*)[4])t) : k_wmore;
+            wi[c] = st.ilu.opcode != NV2AOP_NOP ? wk_op(&st.ilu, c, (const WKind (*)[4])t) : k_wmore;
+            zm[c] = st.mac.opcode != NV2AOP_NOP ? zk_op(&st.mac, c, (const uint8_t (*)[4])zt) : ZK_OTHER;
+            zi[c] = ZK_OTHER;               /* (the ILU's results: no viewport depth) */
+            sm[c] = st.mac.opcode != NV2AOP_NOP ? zs_op(&st.mac, c, (const int16_t (*)[4])zs) : -1;
+            si[c] = st.ilu.opcode != NV2AOP_NOP ? zs_op(&st.ilu, c, (const int16_t (*)[4])zs) : -1;
+        }
+        if (st.mac.opcode != NV2AOP_NOP) {
+            use_op(&st.mac, u, &any);
+            wk_write(&st.mac, wm, t);
+            zk_write(&st.mac, zm, zt);
+            zs_write(&st.mac, sm, zs);
+        }
+        if (st.ilu.opcode != NV2AOP_NOP) {
+            use_op(&st.ilu, u, &any);
+            wk_write(&st.ilu, wi, t);
+            zk_write(&st.ilu, zi, zt);
+            zs_write(&st.ilu, si, zs);
+        }
+        if (st.is_final) {
+            break;
+        }
+    }
+    u->wpos = t[12][3].dp4;     /* R12 is oPos */
+    u->wdep = t[12][3].dp4 >= 0 ? 0 : t[12][3].dep;
+    u->zvp = zt[12][2] == ZK_C59;
+    u->zc = zs[12][2];
+    return true;
+}
+
+size_t hle_vsh_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *k, int pts,
                     char *buf, size_t cap)
 {
     Buf b = { buf, cap, 0, false };
     head(&b, k);
+    if (pts > 0) {
+        put(&b, "  oPts.x = %d.0 / 8.0;\n", pts);
+    }
     bool final = false, fogw = false;
     for (unsigned s = 0; s < nslots && s < HLE_VSH_MAX_SLOTS && !final; s++) {
         Nv2aVshStep st;
@@ -306,22 +619,24 @@ size_t hle_vsh_glsl(const uint32_t *tokens, unsigned nslots, const HleVshKey *k,
     if (!final) {
         return 0;
     }
-    tail(&b, k, fogw);
+    tail(&b, k, fogw, true, pts >= 0);
     return b.overflow ? 0 : b.len;
 }
 
-size_t hle_vsh_glsl_wrap(const HleVshKey *k, const char *body, bool fogw, char *buf, size_t cap)
+size_t hle_vsh_glsl_wrap(const HleVshKey *k, const char *body, bool fogw, bool points, char *buf, size_t cap)
 {
     Buf b = { buf, cap, 0, false };
     head(&b, k);
     put(&b, "%s", body);
-    tail(&b, k, fogw);
+    tail(&b, k, fogw, false, points);
     return b.overflow ? 0 : b.len;
 }
 
 /* main's end: the outputs from the registers, oPos (screen space) to clip
- * space. fogw: oFog was written. */
-static void tail(Buf *bp, const HleVshKey *k, bool fogw)
+ * space. fogw: oFog was written; carry: a title's program (not the fixed
+ * function's, ffhw.c, whose push block's mvp is its matrix), which takes the
+ * fog left for it when it writes none. */
+static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points)
 {
     Buf b = *bp;
     /* specular off (NV2A SPECULAR_ENABLE clear): the pixel stage sees
@@ -333,17 +648,26 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw)
             "  vBack0 = clamp(oB0, 0.0, 1.0);\n"
             "  vBack1 = %s;\n"
             "  vTex0 = oT0; vTex1 = oT1; vTex2 = oT2; vTex3 = oT3;\n", d1, b1);
-    /* A program that leaves oFog alone is not fogged: Halo draws its Bink
-     * movies with fog enabled through a program writing no oFog, and they
-     * show on the console. Unfogged is factor 1 under FOGTABLEMODE NONE
-     * (vertex fog), distance 0 under the table modes. */
+    /* A program that leaves oFog alone takes the fog the vertex 6 before it
+     * left (the NV2A's last 6 vertices, pb/pbdraw.c g_fogc): the draw's
+     * vertex i's at i mod 6 in the push block's mvp (vk/draw.c), or, nothing
+     * left, unfogged: Halo draws its Bink movies with fog enabled through a
+     * program writing no oFog, and they show on the console (factor 1 under
+     * FOGTABLEMODE NONE, vertex fog, distance 0 under the table modes). */
     if (fogw) {
         put(&b, "  vFog = oFog.x;\n");
+    } else if (carry) {
+        put(&b, "  { int m = gl_VertexIndex %% 6; vFog = pc.mvp[m >> 2][m & 3]; }\n");
     } else {
         put(&b, "  vFog = %s;\n", k->fog_table ? "0.0" : "1.0");
     }
-    put(&b, "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u));\n"
-            /* screen space -> clip space (the NV2A rasterizer's subpixel
+    /* a point's size in the target's pixels, the console's on an
+     * antialiased one (ff.h HLE_POINT_AA_GLSL); other primitives' texts as
+     * they were */
+    put(&b, points ? "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u)) * "
+                     HLE_POINT_AA_GLSL ";\n"
+                   : "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u));\n");
+    put(&b, /* screen space -> clip space (the NV2A rasterizer's subpixel
              * placement, ff.h) */
             "  float w = oPos.w;\n"
             "  if (w == 0.0) w = 1.0;\n"
@@ -360,14 +684,11 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw)
      * must not clip the primitive (Forza's sky dome past the far plane, its
      * minimap at z far below 0), so the clip z only keeps w >= 0. */
     if (!k->wbuf && !k->zfree) {
-        put(&b, HLE_ZNORM_GLSL("oPos.z", "zN"));
+        put(&b, HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZCLIP_GLSL("zN", "w", "zC"));
     }
-    put(&b, "  gl_Position = vec4(ndc * w, %s, w);\n", k->wbuf || k->zfree ? "0.0" : "zN * w");
+    put(&b, "  gl_Position = vec4(ndc * w, %s, w);\n", k->wbuf || k->zfree ? "0.0" : "zC");
     if (k->zclamp && g_hle_glsl_zclamp) {
         put(&b, HLE_ZCLAMP_GLSL);
-    }
-    if (g_hle_glsl_zw) {
-        put(&b, HLE_ZW_NUDGE_GLSL);
     }
     put(&b, "%s}\n", k->wbuf ? "  vW = w;\n" : "");
     *bp = b;

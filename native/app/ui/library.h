@@ -16,18 +16,26 @@ typedef struct LibGame {
     XdGame g;               /* g.title: the name shown (the user's, if renamed) */
     UiTex *icon_tex, *cover_tex;
     bool cover_tried;       /* its file looked for */
+#ifdef XBASED_UWP
+    bool icon_tried;        /* the same, its icon */
+    unsigned pic_asked[2];  /* library.c's: the last read asked for (icon, cover) */
+#endif
     int64_t mtime;
     char orig[128];         /* renamed: the disc's own name; "" otherwise */
     bool hidden;            /* hidden from the Games screen (lib_show_hidden) */
     bool fav;               /* a favorite (first on the Games screen) */
     int64_t played;         /* when it was last played (time_t), 0 never */
     int64_t playtime;       /* how long it has been played, in seconds */
+    int order;              /* its place in the user's own order (1 the first), 0 none yet */
     /* the library's own (library.c): a file is an entry for good (its
      * pointer stays valid until lib_shutdown); one that went away, or a
      * second copy of a game and version another entry shows, isn't shown */
     bool gone, dup;
     bool replaced;          /* its file changed: another entry has it now */
     bool fetch_tried;       /* box art looked for online this run */
+#ifdef XBASED_UWP
+    bool fetch_if_none;     /* queued by lib_fetch_all_covers: fetched only if there's no cover yet */
+#endif
     unsigned seen;          /* the scan pass that found it last */
 } LibGame;
 
@@ -69,6 +77,9 @@ UiTex *lib_cover_preview(const char *name, bool *failed);
 /* g's cover set to a name's fetched picture: false if it isn't here yet. */
 bool lib_set_cover_name(LibGame *g, const char *name);
 void lib_poll(void);
+/* A game with this key ("%08X.%u", any case) is in the library (its file
+ * found by the scan): its icon and cover are the library's. */
+bool lib_has_key(const char *key);
 void lib_shutdown(void);
 /* A PNG (or JPEG) file as a texture, NULL if it can't be read. */
 UiTex *lib_load_png(const char *path);
@@ -82,9 +93,17 @@ void lib_show_hidden(bool show);
 int lib_hidden_count(void);
 /* A favorite or not; played now (launched). Kept in custom.txt too. */
 void lib_set_favorite(LibGame *g, bool fav);
+/* The user's own order (#575): g put before `before` (NULL: last), the
+ * games numbered again (those not in it yet after the rest, by title). */
+void lib_order_move(LibGame *g, LibGame *before);
 void lib_set_played(LibGame *g);
 /* A session of g's ended after seconds of play: its time played grows. */
 void lib_add_playtime(LibGame *g, int64_t seconds);
+#ifdef XBASED_UWP
+/* the Xbox: the user's changes (names, hidden, favorites, time played)
+ * written, as they are on a thread of their own there */
+void lib_save_wait(void);
+#endif
 /* When the game played last was played (time_t), 0 none: the Games screen
  * marks that game. */
 int64_t lib_last_played_time(void);

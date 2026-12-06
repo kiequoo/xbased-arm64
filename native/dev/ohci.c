@@ -10,7 +10,8 @@
  * Topology (the 1.0 console's): the front panel hub on root port 1, and on
  * its ports 3, 4, 1, 2 one controller per player — a 3-port hub with the
  * gamepad on port 1 and its two slots on ports 2 and 3 (with voice=1, the
- * Communicator in player 1's first slot: communicator.c).
+ * Communicator in player 1's first slot: communicator.c; with mu=1, a
+ * memory unit in the first slot free: xmu.c).
  *
  * Isochronous endpoints (the Communicator's) take one packet a frame from
  * their head TD: the packet the frame's number falls on, its status word
@@ -161,7 +162,7 @@ static uint64_t now_ns(void)
 /* Guest physical memory, bounds-checked. */
 static uint8_t *phys(Ohci *o, uint32_t pa, uint32_t len)
 {
-    if ((uint64_t)pa + len > o->vm->ram_size) {
+    if ((uint64_t)pa + len > o->vm->phys_end) {
         return NULL;
     }
     return o->vm->phys + pa;
@@ -814,11 +815,20 @@ void nc_dev_ohci_init(struct NcVm *vm)
     g_front_hub = front_hub;
     NcUsbDev *front = front_hub && players ? nc_usb_hub_new(4) : NULL;
     const char *voice = getenv("NC_VOICE");
+    const char *mu = getenv("NC_MU");
     for (unsigned p = 0; p < 4; p++) {
         g_pad_hub[p] = nc_usb_hub_new(3);
         nc_usb_hub_attach(g_pad_hub[p], 1, nc_xid_gamepad_new(p));
-        if (p == 0 && voice && atoi(voice)) {
+        const bool comm = p == 0 && voice && atoi(voice);
+        if (comm) {
             nc_usb_hub_attach(g_pad_hub[p], 2, nc_comm_new());     /* slot A: the Communicator */
+        }
+        if (p == 0 && mu && atoi(mu)) {
+            /* the memory unit: slot A, or B beside the Communicator */
+            NcUsbDev *x = nc_xmu_new();
+            if (x) {
+                nc_usb_hub_attach(g_pad_hub[p], comm ? 3 : 2, x);
+            }
         }
         if (!((mask >> p) & 1)) {
             continue;

@@ -1,0 +1,15 @@
+; what the C library's own string and jump functions come from in a UWP
+; app (as MSVC's builds have them): the VCLibs framework's runtime, which
+; the package depends on (SDL3-uwp's own), not ucrtbase's private exports
+LIBRARY VCRUNTIME140_APP.dll
+EXPORTS
+__intrinsic_setjmp
+longjmp
+memchr
+memcmp
+memcpy
+memmove
+memset
+strchr
+strrchr
+strstr

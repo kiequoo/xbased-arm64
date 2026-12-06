@@ -13,6 +13,9 @@
 #include "hw/xbox/hle/tex/xg_swizzle.h"
 #include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/guest_ram.h"
+#ifdef XBASED_DOZEN
+#include "hw/xbox/hle/vk/quirks.h"
+#endif
 
 /* ---- arena ------------------------------------------------------------------- */
 
@@ -118,6 +121,42 @@ static uint32_t level_bytes(const HleFmtInfo *fi, uint32_t w, uint32_t h, uint32
     *row = w * fi->bpp / 8;
     return *row * h;
 }
+#ifdef XBASED_DOZEN
+
+/* HLE_QUIRK_COPY_ALIGN: n levels, each rows[i] rows of row[i] bytes one
+ * after another. True when D3D12 can't copy that layout in one go (a level
+ * off a 512-byte boundary, or rows not 256 bytes apart), with the size of
+ * the one it can in *padded (HleCmdTex.row_align 256: each level at the
+ * next 512-byte boundary, its rows 256 bytes apart rounded up). */
+static bool copy_pad(const uint32_t *row, const uint32_t *rows, uint32_t n, uint32_t *padded)
+{
+    uint32_t tpos = 0, apos = 0;
+    bool pad = false;
+    for (uint32_t i = 0; i < n; i++) {
+        pad |= (row[i] & 255u) || (tpos & 511u);
+        apos = ROUND_UP(apos, 512u) + ROUND_UP(row[i], 256u) * rows[i];
+        tpos += row[i] * rows[i];
+    }
+    *padded = apos;
+    return pad;
+}
+
+/* The levels in src (one after another) into dst as copy_pad lays them out */
+static void copy_padded(uint8_t *dst, const uint8_t *src, const uint32_t *row,
+                        const uint32_t *rows, uint32_t n)
+{
+    uint32_t tpos = 0, apos = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t prow = ROUND_UP(row[i], 256u);
+        apos = ROUND_UP(apos, 512u);
+        for (uint32_t r = 0; r < rows[i]; r++) {
+            memcpy(dst + apos + r * prow, src + tpos + r * row[i], row[i]);
+        }
+        apos += prow * rows[i];
+        tpos += row[i] * rows[i];
+    }
+}
+#endif
 
 /* DXT1/3/5 (BC1/2/3) volume -> A8R8G8B8 (bytes B, G, R, A). A DXT volume
  * level is not its slices one after another: the NV2A takes the depth four
@@ -199,8 +238,31 @@ static void dxt_volume(uint32_t xfmt, const uint8_t *s, uint32_t w, uint32_t h, 
     }
 }
 
+/* A DXT1 volume whose bytes are DXT3 blocks: every 16 bytes an opaque alpha
+ * block (eight 0xFF) and a colour block, the same bytes as DXT1 at twice the
+ * depth. Fable: The Lost Chapters' fog is such a volume (64 x 64 x 64 DXT1 in
+ * its header, 64 x 64 x 32 DXT3 in its data; neighbouring colour blocks match
+ * four by four, a column's four slices): read as DXT1 every other slice was
+ * transparent black, and the fog, whose density is the volume's blue, came
+ * out in flat bands (#512). Read as DXT3 at half the depth it is the smooth
+ * noise the game draws. Any colour block not eight 0xFF: a volume of only
+ * 0xFF blocks is DXT1's own transparent one. */
+static bool dxt1_holds_dxt3(const uint8_t *s, uint32_t w, uint32_t h, uint32_t d)
+{
+    const size_t n = (size_t)((w + 3) / 4) * ((h + 3) / 4) * d / 2;     /* 16-byte units */
+    static const uint8_t k_ff[8] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    bool colour = false;
+    for (size_t i = 0; i < n; i++, s += 16) {
+        if (memcmp(s, k_ff, 8)) {
+            return false;
+        }
+        colour |= memcmp(s + 8, k_ff, 8) != 0;
+    }
+    return colour;
+}
+
 /* A4R4G4B4 -> A8R8G8B8 (bytes B, G, R, A), each 4-bit value n as n * 17, for a
- * GPU without the 4444 formats (Mali's r26: HleCaps.x4444 off) */
+ * GPU without the 4444 formats (HleCaps.x4444 off) */
 static void expand_4444(const uint16_t *s, size_t n, uint32_t *out)
 {
     for (size_t i = 0; i < n; i++) {
@@ -250,12 +312,28 @@ static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
         return false;
     }
     uint8_t *dst;
+#ifdef XBASED_DOZEN
+    uint32_t total = d->w * d->h * 4, padded = total;
+    const uint32_t row = d->w * 4, rows = d->h;
+    const bool align = hle_quirk(HLE_QUIRK_COPY_ALIGN);
+    const bool pad = align && copy_pad(&row, &rows, 1, &padded);
+    uint32_t off = arena_alloc(padded, align ? 512 : 16, &dst);
+    if (off == HLE_ARENA_FULL) {
+        return false;
+    }
+    g_autofree uint8_t *tight = pad ? g_malloc(total) : NULL;
+    yuv_convert(src, pitch, d->w, d->h, d->fmt == HLE_XFMT_UYVY, pad ? tight : dst);
+    if (pad) {
+        copy_padded(dst, tight, &row, &rows, 1);
+    }
+#else
     uint32_t total = d->w * d->h * 4;
     uint32_t off = arena_alloc(total, 16, &dst);
     if (off == HLE_ARENA_FULL) {
         return false;
     }
     yuv_convert(src, pitch, d->w, d->h, d->fmt == HLE_XFMT_UYVY, dst);
+#endif
     static unsigned s_logged;
     if (s_logged++ < 4) {               /* movies: when their frames start converting */
         hle_log("xbased-hle-front", "YUV texture %u: %ux%u %s converted (#%u of 4 logged)", id,
@@ -270,7 +348,12 @@ static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
     c->levels = 1;
     c->faces = 1;
     c->arena_off = off;
+#ifdef XBASED_DOZEN
+    c->arena_len = padded;
+    c->row_align = pad ? 256 : 0;
+#else
     c->arena_len = total;
+#endif
     return true;
 }
 
@@ -334,8 +417,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         return false;
     }
     /* P8 expands to A8R8G8B8 on the way into the arena, and so does DXT in a
-     * volume (dxt_volume) or on a GPU without BC (Mali, PowerVR's B-Series:
-     * one slice); a volume's levels are depth slices (3D swizzle, or DXT
+     * volume (dxt_volume) or on a GPU without BC (one slice); a volume's levels are depth slices (3D swizzle, or DXT
      * blocks in groups of four slices), depth halving per level */
     bool vol = d.kind == HLE_RK_VOLUME;
     bool dxtd = (fi->flags & HLE_FI_DXT) && (vol || !g_hvk.caps.bc);
@@ -352,6 +434,19 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     const HleFmtInfo *ofi = hle_fmt_info(oxfmt);
     uint32_t faces = d.kind == HLE_RK_CUBE ? 6 : 1, levels = MAX(ri.levels, 1u);
     uint32_t depth = vol ? MAX(d.d, 1u) : 1;
+    /* a one-level DXT1 volume whose bytes are DXT3 blocks: DXT3 at half the depth */
+    uint32_t vfmt = d.fmt;
+    if (vol && d.fmt == HLE_XFMT_DXT1 && levels == 1 && faces == 1 && depth >= 2 && !(depth & 1) &&
+        ri.bytes >= (uint32_t)((d.w + 3) / 4) * ((d.h + 3) / 4) * depth * 8 &&
+        dxt1_holds_dxt3(src, d.w, d.h, depth)) {
+        vfmt = HLE_XFMT_DXT3;
+        depth /= 2;
+        static unsigned s_logged;
+        if (s_logged++ < 8) {
+            hle_log("xbased-hle-front", "texture %u: a %ux%ux%u DXT1 volume of DXT3 blocks, read as %ux%ux%u DXT3",
+                    id, d.w, d.h, depth * 2, d.w, d.h, depth);
+        }
+    }
     /* what it comes to in the arena, in 64 bits: an expanded volume (P8, DXT) is up to eight
      * times its data */
     uint64_t total64 = 0;
@@ -365,6 +460,44 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         return false;                           /* more than any arena */
     }
     const uint32_t total = (uint32_t)total64;
+#ifdef XBASED_DOZEN
+    /* HLE_QUIRK_COPY_ALIGN: the arena layout copy_pad gives, when the
+     * levels one after another won't do */
+    uint32_t lrow[6 * 16], lrows[6 * 16], nl = 0, padded = total;
+    const bool align = hle_quirk(HLE_QUIRK_COPY_ALIGN) && faces * levels <= ARRAY_SIZE(lrow);
+    for (uint32_t f = 0; align && f < faces; f++) {
+        for (uint32_t l = 0; l < levels; l++, nl++) {
+            const uint32_t n = level_bytes(ofi, MAX(d.w >> l, 1u), MAX(d.h >> l, 1u), &lrow[nl]) *
+                               MAX(depth >> l, 1u);
+            lrows[nl] = lrow[nl] ? n / lrow[nl] : 0;
+        }
+    }
+    const bool pad = align && copy_pad(lrow, lrows, nl, &padded);
+    uint8_t *dst, *adst;
+    uint32_t off = arena_alloc(padded, align ? 512 : 16, &adst);
+    if (off == HLE_ARENA_FULL) {
+        return false;
+    }
+    /* 2D textures straight into that layout, volumes through a scratch
+     * copy */
+    const bool direct = pad && !vol && !dxtd;
+    g_autofree uint8_t *tight = pad && !direct ? g_malloc(total) : NULL;
+    dst = tight ? tight : adst;
+    uint32_t pos = 0, apos = 0;
+    for (uint32_t f = 0; f < faces; f++) {
+        for (uint32_t l = 0; l < levels; l++) {
+            uint32_t w = MAX(d.w >> l, 1u), h = MAX(d.h >> l, 1u), row, pitch;
+            uint32_t dd = MAX(depth >> l, 1u), n = level_bytes(ofi, w, h, &row) * dd;
+            /* where the level goes, its rows how far apart */
+            uint8_t *lp = dst + pos;
+            uint32_t lpitch = row;
+            if (direct) {
+                apos = ROUND_UP(apos, 512u);
+                lp = adst + apos;
+                lpitch = ROUND_UP(row, 256u);
+                apos += row ? n / row * lpitch : 0;
+            }
+#else
     uint8_t *dst;
     uint32_t off = arena_alloc(total, 16, &dst);
     if (off == HLE_ARENA_FULL) {
@@ -375,6 +508,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         for (uint32_t l = 0; l < levels; l++) {
             uint32_t w = MAX(d.w >> l, 1u), h = MAX(d.h >> l, 1u), row, pitch;
             uint32_t dd = MAX(depth >> l, 1u), n = level_bytes(ofi, w, h, &row) * dd;
+#endif
             const uint8_t *s = src + hle_res_subresource(&d, f, l, &pitch);
             /* a bordered level (hle_res_level): the image inside the border;
              * a cube's border holds its neighbours' texels, which the host's
@@ -383,8 +517,13 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
             hle_res_level(&d, l, &sw, &sh, &bo);
             HleXgRect img = { bo, bo, w, h };
             /* x16: the 16-bit texels to a scratch copy first, expanded below */
+#ifdef XBASED_DOZEN
+            uint8_t *out = lp;
+            uint32_t orow = lpitch;
+#else
             uint8_t *out = dst + pos;
             uint32_t orow = row;
+#endif
             g_autofree uint8_t *t16 = NULL;
             if (x16) {
                 orow = w * 2;
@@ -394,7 +533,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                 dxt_volume(d.fmt, s, w, h, 1, (uint32_t *)(dst + pos));
             } else if (vol) {
                 if (dxtd) {
-                    dxt_volume(d.fmt, s, w, h, dd, (uint32_t *)(dst + pos));
+                    dxt_volume(vfmt, s, w, h, dd, (uint32_t *)(dst + pos));
                 } else if (p8) {
                     g_autofree uint8_t *idx = g_malloc((size_t)w * h * dd);
                     hle_xg_unswizzle_box(s, w, h, dd, NULL, idx, w, w * h, 0, 0, 0, 1);
@@ -407,6 +546,50 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                                          fi->bpp / 8);
                 }
             } else if (p8) {
+#ifdef XBASED_DOZEN
+                hle_xg_unswizzle_rect_p8(s, sw, sh, &img, pal, lp, lpitch, 0, 0);
+            } else if (fi->flags & HLE_FI_SWZ) {
+                hle_xg_unswizzle_rect(s, sw, sh, &img, out, orow, 0, 0, fi->bpp / 8);
+            } else if (fi->flags & HLE_FI_DXT) {
+                for (uint32_t r = 0; lpitch != row && r < n / row; r++) {
+                    memcpy(lp + r * lpitch, s + r * row, row);
+                }
+                if (lpitch == row) {
+                    memcpy(lp, s, n);
+                }
+            } else {
+                const uint32_t rb = x16 ? orow : row;   /* a row's bytes */
+                uint32_t sp = pitch ? pitch : rb;
+                for (uint32_t y = 0; y < h; y++) {
+                    memcpy(out + y * orow, s + y * sp, rb);
+                }
+            }
+            if (h5[2] && !p8 && !dxtd && !x16 && !(fi->flags & HLE_FI_DXT)) {
+                /* signed channels (hle_tex_sign_xor): their bytes flipped */
+                for (uint32_t y = 0; y < h * dd; y++) {
+                    if (fi->bpp == 32) {
+                        uint32_t *p = (uint32_t *)(out + (size_t)y * orow);
+                        for (uint32_t x = 0; x < w; x++) {
+                            p[x] ^= h5[2];
+                        }
+                    } else if (fi->bpp == 16) {
+                        uint16_t *p = (uint16_t *)(out + (size_t)y * orow);
+                        for (uint32_t x = 0; x < w; x++) {
+                            p[x] ^= (uint16_t)h5[2];
+                        }
+                    }
+                }
+            }
+            /* x16: expanded a row at a time (rows lpitch apart) */
+            for (uint32_t y = 0; x16 && y < h * dd; y++) {
+                const uint16_t *i16 = (const uint16_t *)t16 + (size_t)y * w;
+                uint32_t *o32 = (uint32_t *)(lp + (size_t)y * lpitch);
+                if (x4444) {
+                    expand_4444(i16, w, o32);
+                } else {
+                    hle_tex_expand_r6g5b5(i16, w, h5[2], o32);
+                }
+#else
                 hle_xg_unswizzle_rect_p8(s, sw, sh, &img, pal, dst + pos, row, 0, 0);
             } else if (fi->flags & HLE_FI_SWZ) {
                 hle_xg_unswizzle_rect(s, sw, sh, &img, out, orow, 0, 0, fi->bpp / 8);
@@ -438,6 +621,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
             } else if (r655) {
                 hle_tex_expand_r6g5b5((const uint16_t *)t16, (size_t)w * h * dd, h5[2],
                                       (uint32_t *)(dst + pos));
+#endif
             }
             pos += n;
         }
@@ -448,24 +632,32 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
             const char *e = getenv("XBASED_HLE_TEXDUMP");
             want = e ? atoll(e) : -1;
         }
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
         {   /* on demand: a new value of debug.xbased.texdump=<id>, its next upload */
             static HleProp prop;
-            char v[PROP_VALUE_MAX];
+            char v[NC_PROP_VALUE_MAX];
             if (hle_prop_new(&prop, "debug.xbased.texdump", v) && atoll(v) > 0) {
                 want = atoll(v);
             }
         }
-#endif
         if (want == id) {
             want = -1;
             g_autofree char *p = g_strdup_printf("%shle_shadow/tex_%u_f%x_%ux%u_l%u.bin",
                                                  hle_host_base_path(), id, oxfmt, d.w, d.h,
                                                  levels);
+#ifdef XBASED_DOZEN
+            g_file_set_contents(p, (const char *)dst, direct ? padded : total, NULL);
+            hle_log("xbased-hle-front", "texdump %s (%u bytes)", p, direct ? padded : total);
+        }
+    }
+    if (tight) {
+        copy_padded(adst, tight, lrow, lrows, nl);
+    }
+#else
             g_file_set_contents(p, (const char *)dst, total, NULL);
             hle_log("xbased-hle-front", "texdump %s (%u bytes)", p, total);
         }
     }
+#endif
     HleCmdTex *c = hle_fe_begin(HLE_OP_TEX, sizeof(*c));
     c->id = id;
     c->xfmt = oxfmt;
@@ -475,7 +667,12 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     c->levels = levels;
     c->faces = faces;
     c->arena_off = off;
+#ifdef XBASED_DOZEN
+    c->arena_len = padded;
+    c->row_align = pad ? 256 : 0;
+#else
     c->arena_len = total;
+#endif
     return true;
 }
 
@@ -547,10 +744,28 @@ uint32_t hle_draw_prim_topology(uint32_t pt)
     case PT_TRIANGLESTRIP:
     case PT_QUADSTRIP:     return VT_TRI_STRIP;    /* same vertex order */
     case PT_TRIANGLEFAN:
+#ifdef XBASED_DOZEN
+    case PT_POLYGON:       return hle_quirk(HLE_QUIRK_FAN_LISTS) ? VT_TRIS : VT_TRI_FAN;
+    default:               return VT_TRIS;         /* lists; quads become triangles */
+    }
+}
+
+static bool fan_list(uint32_t pt)
+{
+    return (pt == PT_TRIANGLEFAN || pt == PT_POLYGON) && hle_quirk(HLE_QUIRK_FAN_LISTS);
+}
+
+bool hle_draw_prim_converted(uint32_t pt)
+{
+    return pt == PT_QUADLIST || pt == PT_LINELOOP || pt == PT_QUADLIST_EDGES ||
+           pt == PT_QUADSTRIP_EDGES || fan_list(pt);
+}
+#else
     case PT_POLYGON:       return VT_TRI_FAN;
     default:               return VT_TRIS;         /* lists; quads become triangles */
     }
 }
+#endif
 
 uint32_t hle_draw_prim_count(uint32_t pt, uint32_t n)
 {
@@ -566,6 +781,11 @@ uint32_t hle_draw_prim_count(uint32_t pt, uint32_t n)
     if (pt == PT_QUADSTRIP_EDGES) {
         return n >= 4 ? (n / 2 - 1) * 8 : 0;
     }
+#ifdef XBASED_DOZEN
+    if (fan_list(pt)) {
+        return n >= 3 ? (n - 2) * 3 : 0;
+    }
+#endif
     return n;
 }
 
@@ -590,6 +810,16 @@ void hle_draw_prim_indices(uint32_t pt, const uint16_t *in, uint32_t n, uint32_t
                 *out++ = IN(v[(e + 1) & 3]);
             }
         }
+#ifdef XBASED_DOZEN
+        return;
+    }
+    if (fan_list(pt)) {
+        /* triangle i as Vulkan's fan has it: i + 1, i + 2, 0 (the same
+         * provoking vertex and winding) */
+        for (uint32_t i = 0; i + 2 < n; i++) {
+            *out++ = IN(i + 1); *out++ = IN(i + 2); *out++ = IN(0);
+        }
+#endif
         return;
     }
     for (uint32_t i = 0; i < n; i++) {
@@ -606,7 +836,7 @@ void hle_draw_prim_indices(uint32_t pt, const uint16_t *in, uint32_t n, uint32_t
 void hle_res_upload(uint32_t id, uint32_t pa, uint32_t pitch, uint32_t n,
                     const HleRect *rects, const int32_t (*pts)[2])
 {
-    uint32_t lo = UINT32_MAX, hi = 0, i = 0;
+    uint32_t i = 0;
     while (i < n) {
         const uint32_t i0 = i, i1 = MIN(n, i0 + HLE_CMD_MAX_RECTS);
         uint32_t clo = UINT32_MAX, chi = 0;
@@ -614,26 +844,19 @@ void hle_res_upload(uint32_t id, uint32_t pa, uint32_t pitch, uint32_t n,
             clo = MIN(clo, pa + (uint32_t)MAX(rects[i].y1, 0) * pitch);
             chi = MAX(chi, pa + (uint32_t)MAX(rects[i].y2, 0) * pitch);
         }
-        /* guest RAM the GPU can't read (not imported), or rows the CPU
-         * rewrote while the GPU read them in place (a first write waited:
-         * a CPU-drawn target uploaded every frame made every frame's first
-         * write wait for the GPU, Midnight Club 3 ~40 waits a second): the
-         * rows, as they are now, through the arena (allocated before the
-         * command: a full arena kicks one) */
-        uint32_t arena = 0;
+        /* the rows, as they are now, through the arena (allocated before
+         * the command: a full arena kicks one) */
         const uint8_t *src = chi > clo ? hle_pa_ptr(clo, chi - clo) : NULL;
         if (!src) {
-            continue;                           /* rows that are not memory: none to read, either way */
+            continue;                           /* rows that are not memory: none to read */
         }
-        if (!g_hram.zero_copy || hle_barrier_contended(clo, chi - clo)) {
-            uint8_t *dst;
-            uint32_t off = hle_draw_arena_alloc(chi - clo, &dst);
-            if (off == HLE_ARENA_FULL) {
-                continue;                       /* cmd_upload would skip it too */
-            }
-            memcpy(dst, src, chi - clo);
-            arena = off + 1;
+        uint8_t *dst;
+        uint32_t off = hle_draw_arena_alloc(chi - clo, &dst);
+        if (off == HLE_ARENA_FULL) {
+            continue;                           /* cmd_upload would skip it too */
         }
+        memcpy(dst, src, chi - clo);
+        const uint32_t arena = off + 1;
         HleCmdUpload *c = hle_fe_begin(HLE_OP_UPLOAD, sizeof(*c));
         c->dst = id;
         c->pa = pa;
@@ -646,20 +869,13 @@ void hle_res_upload(uint32_t id, uint32_t pa, uint32_t pitch, uint32_t n,
             c->y[c->nrects++] = pts[i][1];
         }
         hle_fe_commit();
-        if (!arena) {
-            lo = MIN(lo, clo);
-            hi = MAX(hi, chi);
-        }
-    }
-    if (hi > lo) {          /* the GPU reads it at the submission: CPU writes wait */
-        hle_barrier_arm(lo, hi - lo, hle_fe_last_value() + 1);
     }
 }
 
 uint32_t hle_res_rb_fb(uint32_t len)
 {
     uint8_t *p;
-    if (g_hram.zero_copy || !len) {
+    if (!len) {
         return 0;
     }
     if (!g_hland.buf) {
@@ -672,11 +888,6 @@ uint32_t hle_res_rb_fb(uint32_t len)
     return off == HLE_ARENA_FULL ? 0 : off + 1;
 }
 
-bool hle_res_ram_direct(void)
-{
-    return g_hram.zero_copy;
-}
-
 uint32_t hle_res_land_alloc(uint32_t len)
 {
     uint8_t *p;
@@ -687,9 +898,9 @@ uint32_t hle_res_land_alloc(uint32_t len)
     return off == HLE_ARENA_FULL ? 0 : off + 1;
 }
 
-void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value)
+void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot)
 {
-    if (fb && hle_tl_land(value, fb - 1, rb->pa, len)) {
+    if (fb && hle_tl_land(value, fb - 1, rb->pa, len, keep_hot)) {
         rb->fb = fb;
         rb->fb_len = len;
     }

@@ -54,8 +54,14 @@ void nc_frame_raise(void *frame, struct SDL_Window *child);
 /* Full screen (borderless, the panel's mode a multiple of 60 Hz if the
  * frame was asked for it) or a window, in turn. */
 void nc_frame_toggle_fullscreen(void *frame);
+/* Full screen or a window as the settings now say, and full screen's mode
+ * (fs60: the panel's highest a multiple of 60 Hz), changed in the in-game
+ * menu (#567) */
+void nc_frame_set_fullscreen(void *frame, bool fullscreen, bool fs60);
 bool nc_frame_minimized(void *frame);
-/* The session's over (back to the dashboard): the frame goes at once. */
-void nc_frame_close(void *frame);
+/* The session's over (back to the dashboard): the frame goes at once,
+ * handing the screen to to (Windows: a window, the dashboard a game started
+ * on its own started as it quit), NULL the dashboard that started it. */
+void nc_frame_close(void *frame, void *to);
 
 #endif

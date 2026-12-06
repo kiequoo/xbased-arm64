@@ -1,13 +1,11 @@
 /*
  * xbased (xbased for PC) — the front end: an SDL3 window, the controllers and
  * the keyboard, the core on its own thread, the HLE GPU's frames presented
- * into the window once per display refresh (present.c), as the Android
- * app's NativeCoreActivity and app_main.c do.
+ * into the window once per display refresh (present.c).
  *
  *   xbased [disc image] [option...]
  *
- * With no disc image, a file dialog asks for one. Options are the Android
- * app's arguments: the core's (native/core/options.h: scale=, loadstate=,
+ * With no disc image, a file dialog asks for one. Options: the core's (native/core/options.h: scale=, loadstate=,
  * video=, lang=, net=, mods=, uncap, ...), the window's (aspect=auto|4:3|
  * 16:9|stretch, fxaa=0|1, upscale=bilinear|fsr), and
  *   hdd=DIR      the hard disk folder (default: hdd beside the executable)
@@ -23,8 +21,8 @@
  * keyboard while no controller is plugged in (win_keys below).
  *
  * Loading a state, a title's relaunch (XLaunchNewImage) and its reboot
- * start the core again: the process runs itself again with the option the
- * Android app passes its activity (loadstate=, relaunch).
+ * start the core again: the process runs itself again with the option for
+ * it (loadstate=, relaunch).
  */
 #include "native/app/app.h"
 #include "native/app/ui/config.h"
@@ -44,11 +42,14 @@
 #include "native/app/win_frame.h"
 #ifndef _WIN32
 #include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #endif
 #include "native/app/win_auto.h"
 #include "native/app/win_devctl.h"
 #include "native/app/win_mods.h"
+#include "native/app/presets.h"
+#include "native/dev/dev.h"
 #include "native/core/cheats.h"
 #include "native/core/core.h"
 #include "native/core/mods.h"
@@ -59,17 +60,22 @@
 #include "native/net/net.h"
 #include "native/state/save.h"
 #include "native/hle/hle_native.h"
-#include "hw/xbox/hle/vk/native_window.h"
+#include "hw/xbox/hle/vk/window.h"
 
 #include <SDL3/SDL.h>
+#ifdef XBASED_UWP
+#define SDL_MAIN_HANDLED 1  /* the entry's ours (main, below): the next run's note before SDL */
+#include "native/compat/uwp/uwp.h"
+#endif
 #include <SDL3/SDL_main.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include <unistd.h>
 
 #include "native/app/desk.h"   /* windows.h, or its few calls over POSIX */
@@ -93,7 +99,7 @@ static NcCore g_core;
 static void pause_core(bool on);
 static int g_disc_fd = -1;
 static SDL_AtomicInt g_core_state; /* 0 booting, 1 running, -1 failed or stopped */
-static struct ANativeWindow g_nw;
+static HleWindow g_nw;
 static char g_exe_dir[MAX_PATH];
 static char g_data_dir[MAX_PATH]; /* settings, saves, states, the log (cfg_data_dir) */
 static char g_disc[1024];
@@ -230,6 +236,11 @@ static void game_options(const char *disc)
         }
         add_arg(a);
     }
+    if (!cfg_get(&c, "devtime") && nc_io_title_disc_fast(g.title_id)) {
+        /* its disc fast unless its own settings say (native/kernel/io.c) */
+        add_arg("devtime=0");
+        nc_log("xbased-app", "disc speed: fast, the game's default");
+    }
     for (int i = 0; i < ncmd; i++) {
         if (g_nargs < MAX_ARGS) {
             g_args[g_nargs++] = cmdline[i];
@@ -268,8 +279,7 @@ static void game_options(const char *disc)
     /* The console's language and video flags: what changed in the EEPROM
      * taken into the global settings first (console_cfg.c), then the
      * command line's, else the game's own, else the global ones (for "auto"
-     * or none, the interface's language). The game's own language, or the
-     * command line's, is kept even on a disc that seems to lack it. */
+     * or none, the interface's language). */
     cc_sync(&global);
     const char *cl_lang = NULL, *cl_video = NULL;
     for (int i = 0; i < ncmd; i++) {
@@ -288,7 +298,14 @@ static void game_options(const char *disc)
         add_arg("langfixed=1");
     }
     if (!cl_video && !cfg_get(&c, "video")) {
-        snprintf(a, sizeof(a), "video=0x%x", cc_video(&global));
+        /* the game's widescreen over the global flags (#593: its own
+         * setting, the rest still the global ones) */
+        const char *ws = cfg_get(&c, "widescreen");
+        unsigned flags = cc_video(&global);
+        if (ws) {
+            flags = strcmp(ws, "0") ? flags | 0x10000u : flags & ~0x10000u;
+        }
+        snprintf(a, sizeof(a), "video=0x%x", flags);
         add_arg(a);
     }
 }
@@ -313,12 +330,16 @@ static void make_hdd(const char *root)
  * window in XBASED_DASH_HWND. The grant alone left the dashboard without
  * the gamepad on an ROG Xbox Ally X. While this process still has the
  * foreground: before its window hides (hidden, another window has it). */
+/* (a dashboard this game started as it quit, start_dashboard: the window
+ * the screen goes to in place of XBASED_DASH_HWND's) */
+static void *g_hand_to;
+
 static void give_foreground(bool to_dash)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(XBASED_UWP)
     AllowSetForegroundWindow(ASFW_ANY);
-    const char *e = to_dash ? getenv("XBASED_DASH_HWND") : NULL;
-    HWND h = e ? (HWND)(uintptr_t)strtoull(e, NULL, 16) : NULL;
+    const char *e = to_dash && !g_hand_to ? getenv("XBASED_DASH_HWND") : NULL;
+    HWND h = !to_dash ? NULL : g_hand_to ? (HWND)g_hand_to : e ? (HWND)(uintptr_t)strtoull(e, NULL, 16) : NULL;
     if (h && IsWindow(h)) {
         ShowWindow(h, SW_SHOW);
         SetForegroundWindow(h);
@@ -381,13 +402,32 @@ static void pause_core(bool on)
 
 static void saves_finish(void);
 
+#ifdef XBASED_UWP
+/* The Xbox: the app closed by the console (its menu's Quit): no dashboard
+ * after (exit_now) */
+static bool g_uwp_closed;
+static SDL_Window *g_dash_win;  /* the dashboard's window, a game after it in this process */
+#endif
+
 static _Noreturn void exit_now(int code)
 {
     saves_finish();         /* a savestate being written: whole first */
     paused_note();
+#ifdef XBASED_UWP
+    dash_save_wait();       /* the settings the in-game menu saved: written */
+    /* one process for all (uwp.h): back to the dashboard is the app started
+     * again with no game; closed (the console's Quit, xbased's Quit), the
+     * session's note kept for the dashboard's next start (its time played) */
+    fflush(NULL);
+    if (!g_uwp_closed && code != DASH_EXIT_CLOSE && !(code & 0x40000000)) {
+        uwp_restart(0, NULL);
+    }
+    uwp_note_next(0, NULL, 30 * 24 * 3600);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+#endif
     const bool closing = g_frame && !(code & 0x40000000) && !g_frame_keep;
     if (closing) {
-        nc_frame_close(g_frame);    /* the session's end: the frame hands the screen back to the dashboard */
+        nc_frame_close(g_frame, g_hand_to);    /* the session's end: the frame hands the screen back to the dashboard */
     }
     fflush(NULL);
 #ifdef _WIN32
@@ -418,6 +458,13 @@ static void run_again(const char *extra, bool hold)
 {
     pause_core(true);    /* the picture held is the last one */
     nc_audio_set_paused(true);
+#ifdef XBASED_UWP
+    /* the Xbox: the console's splash screen, plain black (the manifest's),
+     * comes between the two runs whatever this one does; after it the
+     * screen stays black until the title's first frame, as a game started
+     * from the dashboard, not this run's picture back for a moment */
+    hold = false;
+#endif
     char hold_path[MAX_PATH + 32] = "";
     if (hold) {
         hold_picture(hold_path, sizeof(hold_path));
@@ -442,7 +489,36 @@ static void run_again(const char *extra, bool hold)
         n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " \"%s\"", extra);
     }
     nc_log("xbased-app", "running again: %s", cmd);
-#ifdef _WIN32
+#if defined(XBASED_UWP)
+    {
+        /* the app started again with these (uwp.h) */
+        SetEnvironmentVariableA("XBASED_HOLD", hold_path[0] ? hold_path : NULL);
+        const char *av[MAX_ARGS + 4];
+        int k = 0;
+        av[k++] = g_disc[0] ? g_disc : "none";
+        for (int i = 0; i < g_ncmdline && k < MAX_ARGS; i++) {
+            const char *a = g_cmdline[i];
+            if (extra && !strncmp(a, extra, name_len) && (a[name_len] == '=' || a[name_len] == 0)) {
+                continue;
+            }
+            if (!a[0] || !strcmp(a, "relaunch") || !strncmp(a, "loadstate=", 10)) {
+                continue;
+            }
+            av[k++] = a;
+        }
+        if (extra) {
+            av[k++] = extra;
+        }
+        saves_finish();
+        paused_note();
+        dash_save_wait();
+        uwp_restart(k, av);
+        /* (refused: the note kept for the app's next start) */
+        nc_log("xbased-app", "the app couldn't start again: it closes, the run left for its next start");
+        fflush(NULL);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+#elif defined(_WIN32)
     SetEnvironmentVariableA("XBASED_HOLD", hold_path[0] ? hold_path : NULL);
     char ev_name[96];
     snprintf(ev_name, sizeof(ev_name), "Local\\xbased-ready-%lu-%llu", (unsigned long)GetCurrentProcessId(),
@@ -606,6 +682,39 @@ static void pad_added(SDL_JoystickID id)
  * clicks, the hat the d-pad, axes 0-1 and 2-3 the sticks), so it becomes a
  * gamepad. gamecontrollerdb.txt beside the executable, if there, has the
  * right one for many more. */
+/* Not a controller though it comes up as a joystick: a keyboard's or mouse's
+ * extra interfaces (System Control, Consumer Control, a knob), touchpads,
+ * pen tablets; or a device with too few buttons for a pad. Given the generic
+ * layout, a Keychron keyboard's System Control took player 2, its resting
+ * axis held a direction, and the Tony Hawk games, which read every port,
+ * turned their menus by themselves (#581). */
+static bool not_a_controller(SDL_JoystickID id, const char *name)
+{
+    static const char *const words[] = {"keyboard", "mouse", "system control", "consumer control",
+                                        "touchpad", "trackpad", "wacom", "stylus"};
+    char low[128];
+    size_t n = 0;
+    for (; name && name[n] && n + 1 < sizeof(low); n++) {
+        low[n] = (char)tolower((unsigned char)name[n]);
+    }
+    low[n] = 0;
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        if (strstr(low, words[i])) {
+            return true;
+        }
+    }
+    SDL_Joystick *j = SDL_OpenJoystick(id);
+    if (!j) {
+        return true;
+    }
+    const int buttons = SDL_GetNumJoystickButtons(j);
+    const int axes = SDL_GetNumJoystickAxes(j);
+    const int hats = SDL_GetNumJoystickHats(j);
+    SDL_CloseJoystick(j);
+    /* (a dance mat or an arcade panel: its directions buttons too, 8 and more) */
+    return buttons < 4 || (axes < 2 && hats < 1 && buttons < 8);
+}
+
 static void joystick_added(SDL_JoystickID id)
 {
     if (SDL_IsGamepad(id)) {
@@ -614,6 +723,10 @@ static void joystick_added(SDL_JoystickID id)
     char guid[64];
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
     const char *name = SDL_GetJoystickNameForID(id);
+    if (not_a_controller(id, name)) {
+        nc_log("xbased-app", "joystick \"%s\" (%s) left out: not a controller", name ? name : "?", guid);
+        return;
+    }
     char map[512];
     snprintf(map, sizeof(map),
              "%s,%s,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,"
@@ -699,6 +812,30 @@ static bool pad_in_shortcut(SDL_Gamepad *pad)
     return pad_guide_held(pad);
 }
 
+/* The run's window in front. Inside the session's frame (Windows) its focus
+ * events don't come: the frame is the window activated, the run's a child
+ * of it, so the window in front is asked (#592; "Mute in background" never
+ * muted there). On its own, or X11's frame, SDL's events say. */
+static bool g_front = true;
+
+static bool run_front(bool focused)
+{
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    if (g_frame && g_nw.hwnd) {
+        const HWND fg = GetForegroundWindow(), c = (HWND)g_nw.hwnd;
+        return fg && (fg == (HWND)g_frame || fg == c || IsChild(fg, c));
+    }
+#endif
+    return focused;
+}
+
+#if defined(_WIN32) && !defined(XBASED_UWP)
+static bool menu_front(void)    /* (the in-game menu's, dash_set_front_hook) */
+{
+    return run_front(true);
+}
+#endif
+
 static void update_pads(bool focused)
 {
     const bool *keys = SDL_GetKeyboardState(NULL);
@@ -718,10 +855,13 @@ static void update_pads(bool focused)
         g_hk_any_eaten = any;
         keys = kept;
     }
+    /* the controllers another program's while the window is behind it,
+     * when asked (pad.bgignore, #592): the game's at rest, no rumble */
+    const bool pads = g_front || !g_map.bg_ignore;
     for (unsigned i = 0; i < 4; i++) {
         NcPadState s;
         memset(&s, 0, sizeof(s));
-        SDL_Gamepad *pad = player_pad((int)i);
+        SDL_Gamepad *pad = pads ? player_pad((int)i) : NULL;
         /* the keyboard: player 1 on auto, any player set to it */
         const bool kb = focused && (g_map.device[i] == -1 || (i == 0 && g_map.device[i] == 0));
         ImPad m;
@@ -737,14 +877,20 @@ static void update_pads(bool focused)
         if (i == 0) {
             nc_auto_pad(&s);
         }
+        /* toggled and held buttons (#543), on what the game would get */
+        m.buttons = s.buttons;
+        memcpy(m.analog, s.analog, sizeof(m.analog));
+        im_apply_modes(&g_map, (int)i, &m, SDL_GetTicks());
+        s.buttons = m.buttons;
+        memcpy(s.analog, m.analog, sizeof(s.analog));
         nc_pad_set(i, &s);
         uint16_t l = 0, r = 0;
         nc_pad_rumble(i, &l, &r);
-        if (!g_map.rumble) {
-            l = r = 0;
-        }
-        if (pad && (l != g_rumble[i][0] || r != g_rumble[i][1])) {
-            SDL_RumbleGamepad(pad, l, r, l || r ? 1000 : 0);
+        l = pads ? im_rumble(&g_map, l) : 0;   /* at the strength set (#543) */
+        r = pads ? im_rumble(&g_map, r) : 0;
+        SDL_Gamepad *rp = pad ? pad : player_pad((int)i);
+        if (rp && (l != g_rumble[i][0] || r != g_rumble[i][1])) {
+            SDL_RumbleGamepad(rp, l, r, l || r ? 1000 : 0);
             g_rumble[i][0] = l;
             g_rumble[i][1] = r;
         }
@@ -765,7 +911,7 @@ static void state_path(int slot, char *out, size_t n)
     snprintf(out, n, "%s/slot%d.hxs", dir, slot);
 }
 
-/* The save runs on a thread of its own, as NativeCoreActivity's does: it
+/* The save runs on a thread of its own: it
  * waits for the GPU to park at a frame, which the window's thread presents
  * meanwhile (from that thread, it waited on itself). */
 static SDL_AtomicInt g_saving;
@@ -842,6 +988,73 @@ static void load_state(int slot)
     }
     snprintf(opt, sizeof(opt), "loadstate=%s", path);
     run_again(opt, true);
+}
+
+/* A render scale or shaders' mode changed in the in-game menu (#567): the
+ * renderer's images and pipelines are made for the run's, so the game goes
+ * on in a run with the new one, from a state taken as the menu closes, the
+ * way a state loads (the frame holds the picture meanwhile). The window's
+ * loop starts the run once the state is written (reload_poll); that run
+ * deletes it once it plays (g_reload_tmp). */
+static bool g_online;               /* (below) */
+static SDL_AtomicInt g_reload;     /* 1: the state written, run again; -1 it couldn't be */
+static char g_reload_path[MAX_PATH * 2];
+static char g_reload_tmp[MAX_PATH * 2];    /* this run's own, loaded: deleted once it plays */
+
+static void *reload_thread(void *arg)
+{
+    (void)arg;
+    const char *err = nc_state_save_begin(g_reload_path);
+    if (!err) {
+        err = nc_state_save_finish();
+    }
+    if (err) {
+        nc_log("xbased-app", "the state to go on from: %s (the setting applies at the next start)", err);
+    }
+    SDL_SetAtomicInt(&g_reload, err ? -1 : 1);
+    SDL_SetAtomicInt(&g_saving, 0);
+    return NULL;
+}
+
+static void reload_start(const char *why)
+{
+    if (g_online || SDL_GetAtomicInt(&g_core_state) != 1 || !hle_pb_active()) {
+        nc_log("xbased-app", "%s: at the next start (no state can be taken now)", why);
+        return;
+    }
+    saves_finish();
+    if (!SDL_CompareAndSwapAtomicInt(&g_saving, 0, 1)) {
+        return;
+    }
+    char p[MAX_PATH * 2];
+    state_path(0, p, sizeof(p));            /* (its folder made) */
+    char *s = strrchr(p, '/');
+    snprintf(g_reload_path, sizeof(g_reload_path), "%.*s/reload.hxs", s ? (int)(s - p) : 0, p);
+    nc_log("xbased-app", "%s: the game goes on in a run with it, from a state taken now", why);
+    pthread_t t;
+    if (pthread_create(&t, NULL, reload_thread, NULL) == 0) {
+        pthread_detach(t);
+    } else {
+        SDL_SetAtomicInt(&g_saving, 0);
+    }
+}
+
+/* the window's loop: the reload's run once its state is written, and this
+ * run's own reload state gone once the game plays */
+static void reload_poll(void)
+{
+    if (SDL_SetAtomicInt(&g_reload, 0) > 0) {
+        char opt[MAX_PATH * 2 + 16];
+        snprintf(opt, sizeof(opt), "loadstate=%s", g_reload_path);
+        run_again(opt, true);
+    }
+    if (g_reload_tmp[0] && SDL_GetAtomicInt(&g_core_state) == 1) {
+        remove(g_reload_tmp);
+        if (!SDL_GetAtomicInt(&g_saving)) {
+            nc_cache_gc(g_reload_tmp);      /* the cache copies only it used */
+        }
+        g_reload_tmp[0] = 0;
+    }
 }
 
 static bool g_uncap;    /* the run's frame rate setting (fast forward goes back to it) */
@@ -933,7 +1146,7 @@ static void screenshot(void)
     GetLocalTime(&t);
     snprintf(p, sizeof(p), "%s/%s-%04d%02d%02d-%02d%02d%02d.jpg", dir, g_key, t.wYear, t.wMonth, t.wDay, t.wHour,
              t.wMinute, t.wSecond);
-    hle_present_shot(p);
+    hle_present_shot_game(p);       /* the game's picture, the black bars around it left out (#468) */
     nc_log("xbased-app", "screenshot: %s", p);
     snprintf(g_shot_asked, sizeof(g_shot_asked), "%s", p);
     g_shot_asked_t = ui_time();
@@ -1100,6 +1313,9 @@ static void frame_mouse_pump(void)
  * all) or clicks, hidden again after 3 still seconds, as the dashboard's */
 static double g_play_ptr_at;    /* when it showed; 0 hidden */
 static float g_play_moved;
+#ifdef XBASED_UWP
+static SDL_Window *g_play_win;   /* the game's (ptr_hide) */
+#endif
 
 static void play_pointer(float moved)
 {
@@ -1120,7 +1336,11 @@ static void play_pointer(float moved)
 static void play_pointer_tick(void)
 {
     if (g_play_ptr_at > 0 && SDL_GetTicks() / 1000.0 - g_play_ptr_at > 3) {
+#ifdef XBASED_UWP
+        ptr_hide(g_play_win);
+#else
         SDL_HideCursor();
+#endif
         g_play_ptr_at = 0;
         g_play_moved = 0;
     }
@@ -1128,7 +1348,11 @@ static void play_pointer_tick(void)
 
 static void play_pointer_off(void)
 {
+#ifdef XBASED_UWP
+    ptr_hide(g_play_win);
+#else
     SDL_HideCursor();
+#endif
     g_play_ptr_at = 0;
     g_play_moved = 0;
 }
@@ -1228,6 +1452,8 @@ static void notice(const char *text, const char *after_file)
     g_notice_t0 = after_file ? 0 : ui_time();
 }
 
+static void presets_tick(void);
+
 /* Each refresh of the window's loop, before it: the overlay it needs, if
  * any. Before the game's first frame, the picture the run before left (or
  * black); then that picture fading into the game's, or the game's rushing
@@ -1235,6 +1461,7 @@ static void notice(const char *text, const char *after_file)
 static void overlay_tick(void)
 {
     screenshot_end();
+    presets_tick();
     if (!ui_is_overlay()) {
         return;
     }
@@ -1327,12 +1554,236 @@ static void overlay_tick(void)
     }
 }
 
+/* ------------------------------------------------------------ shader presets */
+
+/* The CRT filter ("crt": a built-in one, 1-3, or a preset) and the video
+ * signal ("signal") as set (#463); the beam simulator only while the
+ * emulated vblank keeps to 2-4 of the display's refreshes (presets_tick). */
+static struct {
+    char crt[160], sig[64];
+    bool beam;              /* the beam simulator asked for */
+    unsigned k;             /* ... running at k refreshes a frame (0: not) */
+    double bad_t0;          /* the refreshes not fitting it since (0: they do) */
+    bool told;              /* this run's notice of it given */
+    uint32_t seq;           /* the presets' outcome last looked at */
+} g_pre;
+
+static void presets_apply(void)
+{
+    char tube[1200], sig[1200];
+    hle_present_set_crt(nc_presets_crt_builtin(g_pre.crt));
+    const bool beam = nc_presets_is_beam(g_pre.crt);
+    if (!nc_presets_crt_path(g_pre.crt, tube, sizeof(tube)) && g_pre.crt[0] &&
+        !nc_presets_crt_builtin(g_pre.crt) && strcmp(g_pre.crt, "0") != 0) {
+        nc_log("xbased-app", "CRT filter: %s isn't in the shaders folder: none", g_pre.crt);
+    }
+    nc_presets_signal_path(g_pre.sig, sig, sizeof(sig));
+    if (beam != g_pre.beam) {
+        g_pre.beam = beam;
+        g_pre.k = 0;
+        g_pre.bad_t0 = 0;
+    }
+    if (beam && !g_pre.k) {
+        tube[0] = 0;        /* not before the display's refreshes are seen to fit it */
+    }
+    hle_present_set_subframes(beam && g_pre.k ? g_pre.k : 1);
+    hle_present_set_presets(sig, tube);
+}
+
+/* crt, sig: the settings' values (NULL: as they were) */
+static void presets_set(const char *crt, const char *sig)
+{
+    if (crt) {
+        snprintf(g_pre.crt, sizeof(g_pre.crt), "%s", crt);
+    }
+    if (sig) {
+        snprintf(g_pre.sig, sizeof(g_pre.sig), "%s", sig);
+    }
+    presets_apply();
+}
+
+/* Each refresh: a preset that couldn't be made told; the beam simulator on
+ * while the vblank keeps to 2-4 of the display's refreshes (its subframes
+ * that many), off once it doesn't for a while (a notice, once a run). */
+static void presets_tick(void)
+{
+    char why[300];
+    uint32_t seq = 0;
+    const int st = hle_present_presets_state(why, sizeof(why), &seq);
+    if (seq != g_pre.seq) {
+        g_pre.seq = seq;
+        if (st < 0) {
+            char *c = strchr(why, ':');
+            if (c) {
+                *c = 0;
+            }
+            char t[400];
+            snprintf(t, sizeof(t), T(S_PRESET_FAILED), why);
+            notice(t, NULL);
+        }
+    }
+    if (!g_pre.beam) {
+        return;
+    }
+    const unsigned k = nc_dev_nv2a_vblank_refreshes();
+    const double now = ui_time();
+    if (k >= 2 && k <= 4) {
+        g_pre.bad_t0 = 0;
+        if (k != g_pre.k) {
+            g_pre.k = k;
+            nc_log("xbased-app", "CRT beam simulator: %u refreshes a frame", k);
+            presets_apply();
+        }
+        return;
+    }
+    if (g_pre.bad_t0 <= 0) {
+        g_pre.bad_t0 = now;
+    }
+    /* a moment for the display's refreshes to be measured (a run's start, a
+     * window going full screen), a lock lost for a moment kept */
+    if (now - g_pre.bad_t0 < (g_pre.k ? 1.5 : 4.0)) {
+        return;
+    }
+    if (g_pre.k) {
+        g_pre.k = 0;
+        presets_apply();
+    }
+    if (!g_pre.told) {
+        g_pre.told = true;
+        nc_log("xbased-app", "CRT beam simulator: off, the vblank keeps to %u of the display's refreshes "
+               "(needs 2-4: 120, 180 or 240 Hz for 60 Hz games, no G-Sync or FreeSync)", k);
+        notice(T(S_BEAM_OFF), NULL);
+    }
+}
+
+/* A setting as it applies: the game's, else the global one, else def */
+static const char *cfg_eff(const Config *global, const Config *game, const char *key, const char *def)
+{
+    const char *v = game ? cfg_get(game, key) : NULL;
+    if (!v || !v[0]) {
+        v = cfg_get(global, key);
+    }
+    return v && v[0] ? v : def;
+}
+
+/* The settings the in-game menu changes with the game going on (#567), as
+ * the files said when the run started or they last applied: each applies as
+ * it changes (the full screen shortcut's window stays as it is otherwise). */
+static struct {
+    bool seen;
+    int aniso, devtime, maxfps, scale;
+    bool fs, fs60;
+    char shaders[16];
+} g_live;
+static int g_cap_own;   /* the game's own frame limit (fpscap=), over maxfps */
+
+static void live_read(const Config *global, const Config *game, int *aniso, int *devtime, int *maxfps, int *scale,
+                      bool *fs, bool *fs60, char *shaders, size_t sn)
+{
+    *aniso = atoi(cfg_eff(global, game, "aniso", "0"));
+    /* (a game whose disc is fast unless its own settings say: game_options) */
+    const char *dt = game ? cfg_get(game, "devtime") : NULL;
+    *devtime = atoi(dt && dt[0] ? dt : nc_io_title_disc_fast(g_title_id) ? "0" : cfg_eff(global, NULL, "devtime", "2"))
+                   ? 2
+                   : 0;
+    const char *mf = cfg_eff(global, game, "maxfps", "refresh");
+    *maxfps = !strcmp(mf, "refresh") ? -1 : atoi(mf);
+    *scale = atoi(cfg_eff(global, game, "scale", "1"));
+    *fs = strcmp(cfg_eff(global, game, "fullscreen", "1"), "0") != 0;
+    *fs60 = !strcmp(cfg_eff(global, game, "fsrate", "desktop"), "60");
+    snprintf(shaders, sn, "%s", cfg_eff(global, game, "shaders", "hybrid"));
+}
+
+/* the run's start: what its settings' files say */
+static void live_baseline(void)
+{
+    Config global, game;
+    char path[MAX_PATH + 64];
+    snprintf(path, sizeof(path), "%s", cfg_global_path());
+    cfg_load(&global, path);
+    snprintf(path, sizeof(path), "%sgames/%s.ini", g_data_dir, g_key);
+    cfg_load(&game, path);
+    live_read(&global, &game, &g_live.aniso, &g_live.devtime, &g_live.maxfps, &g_live.scale, &g_live.fs, &g_live.fs60,
+              g_live.shaders, sizeof(g_live.shaders));
+    g_live.seen = true;
+}
+
+static void ff_apply(void);
+
+static void live_apply(const Config *global, const Config *game)
+{
+    if (!g_live.seen) {
+        return;
+    }
+    int aniso, devtime, maxfps, scale;
+    bool fs, fs60;
+    char shaders[16];
+    live_read(global, game, &aniso, &devtime, &maxfps, &scale, &fs, &fs60, shaders, sizeof(shaders));
+    if (aniso != g_live.aniso) {
+        g_live.aniso = aniso;
+        nc_hle_set_anisotropy(aniso);
+        nc_log("xbased-app", "anisotropic filtering %dx (the in-game menu)", aniso);
+    }
+    if (devtime != g_live.devtime) {
+        g_live.devtime = devtime;
+        nc_io_set_device_time(devtime);
+    }
+    if (maxfps != g_live.maxfps) {
+        g_live.maxfps = maxfps;
+        g_maxfps = maxfps;
+        if (g_uncap && g_cap_own <= 0) {
+            /* an unlocked game's limit (main's), never under 60 */
+            g_fps_cap = maxfps == 0 ? 0 : maxfps < 0 ? display_hz(g_nw.sdl_window) : maxfps < 60 ? 60 : maxfps;
+            ff_apply();
+            nc_log("xbased-app", "frame rate uncapped, at most %d fps (the in-game menu)", g_fps_cap);
+        }
+    }
+#ifndef XBASED_UWP
+    if (fs != g_live.fs || fs60 != g_live.fs60) {
+        g_live.fs = fs;
+        g_live.fs60 = fs60;
+        if (g_frame) {
+            nc_frame_set_fullscreen(g_frame, fs, fs60);
+        } else if (g_nw.sdl_window) {
+            g_fs60 = fs60;
+            fs_mode(g_nw.sdl_window);
+            SDL_SetWindowFullscreen(g_nw.sdl_window, fs);
+        }
+        nc_log("xbased-app", "%s (the in-game menu)", fs ? fs60 ? "full screen, a multiple of 60 Hz" : "full screen"
+                                                       : "windowed");
+    }
+#endif
+}
+
+static void reload_start(const char *why);
+
+/* As the in-game menu closes: a render scale or shaders' mode other than
+ * the run's goes on in a run with it (reload_start) */
+static void live_reload(const Config *global, const Config *game)
+{
+    if (!g_live.seen) {
+        return;
+    }
+    int aniso, devtime, maxfps, scale;
+    bool fs, fs60;
+    char shaders[16];
+    live_read(global, game, &aniso, &devtime, &maxfps, &scale, &fs, &fs60, shaders, sizeof(shaders));
+    const bool rs = scale != g_live.scale, sh = strcmp(shaders, g_live.shaders) != 0;
+    if (rs || sh) {
+        g_live.scale = scale;
+        snprintf(g_live.shaders, sizeof(g_live.shaders), "%s", shaders);
+        reload_start(rs ? "render scale" : "shaders' mode");
+    }
+}
+
 /* What applies at once of the settings (the picture's shape and filters,
  * the volume): the game's over the global ones. */
 static void apply_cfg(const Config *global, const Config *game, bool sound)
 {
+    live_apply(global, game);
     const Config *pick[2] = {game, global};
     int crop_h = 0, crop_v = 0;     /* none unless set (a game's back to "global" leaves none) */
+    const char *crt = "0", *sig = "off";
     for (int k = 1; k >= 0; k--) {
         const Config *c = pick[k];
         const char *v;
@@ -1355,11 +1806,17 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
         if ((v = cfg_get(c, "upscale"))) {
             nc_present_set_upscale(nc_upscale_from_name(v));
         }
+        if ((v = cfg_get(c, "downsample"))) {
+            nc_present_set_down(atoi(v));
+        }
         if ((v = cfg_get(c, "crt"))) {
-            hle_present_set_crt(atoi(v));
+            crt = v;
+        }
+        if ((v = cfg_get(c, "signal"))) {
+            sig = v;
         }
         if ((v = cfg_get(c, "vsync"))) {
-            hle_present_set_vsync(atoi(v) != 0);
+            hle_present_set_vsync(atoi(v));   /* 0 off, 1 on, 2 adaptive (#554) */
         }
         if ((v = cfg_get(c, "showfps"))) {
             nc_present_set_show_fps(atoi(v) != 0);
@@ -1379,6 +1836,7 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
         }
     }
     nc_present_set_crop(crop_h, crop_v);
+    presets_set(crt, sig);
     g_fx = cfg_bool(global, "ui.fx", true);
 }
 
@@ -1388,17 +1846,177 @@ static void live_cfg(const struct Config *global, const struct Config *game)
     apply_cfg(global, game, false);
 }
 
-static void quit_to_dash(SDL_Window *win)
+/* The dashboard that started this game, still there to come back to. A
+ * game started on its own (a desktop shortcut, a front end like Playnite,
+ * the command line) has none. */
+static bool dash_waiting(void)
+{
+#ifdef XBASED_UWP
+    return true;    /* the dashboard comes back as the app starts again (exit_now) */
+#endif
+    const char *e = getenv("XBASED_DASH_PID");
+    const unsigned long pid = e && e[0] ? strtoul(e, NULL, 10) : 0;
+    if (!pid) {
+        return false;
+    }
+#ifdef _WIN32
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!h) {
+        return false;
+    }
+    const bool alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+    CloseHandle(h);
+    return alive;
+#else
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#endif
+}
+
+#if defined(_WIN32) && !defined(XBASED_UWP)
+typedef struct {
+    DWORD pid;
+    HWND h;
+} WinOf;
+
+/* the first visible top-level window of a process */
+static BOOL CALLBACK win_of(HWND h, LPARAM p)
+{
+    WinOf *w = (WinOf *)p;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == w->pid && IsWindowVisible(h) && !GetWindow(h, GW_OWNER)) {
+        w->h = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+#endif
+
+/* Quit to dashboard in a game started on its own went to the desktop,
+ * since no dashboard was waiting for it. Now it starts one, and this
+ * process goes once that one's window has drawn, handing it the screen
+ * and the keyboard (#404). */
+static void start_dashboard(void)
+{
+    /* the session's own, which the dashboard's games make again */
+    static const char *const k_session[] = {"XBASED_FRAME_HWND", "XBASED_FRAME_TOKEN", "XBASED_FRAME_XID",
+                                            "XBASED_DESKTOP_HZ", "XBASED_ASLR_RUN",   "XBASED_HOLD",
+                                            "XBASED_RECT",       "XBASED_PAUSED_FILE"};
+    for (unsigned i = 0; i < sizeof(k_session) / sizeof(k_session[0]); i++) {
+#ifdef _WIN32
+        SetEnvironmentVariableA(k_session[i], NULL);
+#else
+        unsetenv(k_session[i]);
+#endif
+    }
+    nc_log("xbased-app", "started on its own, no dashboard waits for it: one started to go back to");
+#if defined(XBASED_UWP)
+    /* (exit_now starts the app again as the dashboard) */
+#elif defined(_WIN32)
+    char exe[MAX_PATH], cmd[MAX_PATH + 4];
+    GetModuleFileNameA(NULL, exe, sizeof(exe));
+    snprintf(cmd, sizeof(cmd), "\"%s\"", exe);
+    char ev_name[96];
+    snprintf(ev_name, sizeof(ev_name), "Local\\xbased-dash-%lu-%llu", (unsigned long)GetCurrentProcessId(),
+             (unsigned long long)GetTickCount64());
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ev_name);
+    SetEnvironmentVariableA("XBASED_READY", ev ? ev_name : NULL);
+    PROCESS_INFORMATION pi;
+    const bool ok = xb_spawn(exe, cmd, g_exe_dir, &pi);
+    SetEnvironmentVariableA("XBASED_READY", NULL);
+    if (!ok) {
+        nc_log("xbased-app", "the dashboard couldn't start (error %lu)", GetLastError());
+        if (ev) {
+            CloseHandle(ev);
+        }
+        return;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    wait_next_run(ev, pi.hProcess);
+    WinOf w = {pi.dwProcessId, NULL};
+    EnumWindows(win_of, (LPARAM)&w);
+    g_hand_to = w.h;
+    CloseHandle(pi.hProcess);
+#else
+    /* the AppImage itself, not its mounted copy, which goes with this
+     * session's first process */
+    const char *ai = getenv("APPIMAGE");
+    char self[PATH_MAX];
+    const char *exe = ai && ai[0] ? ai : NULL;
+    if (!exe) {
+        const ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
+        if (n <= 0) {
+            return;
+        }
+        self[n] = 0;
+        exe = self;
+    }
+    int rp[2] = {-1, -1};
+    if (pipe(rp) == 0) {
+        char fd[16];
+        snprintf(fd, sizeof(fd), "%d", rp[1]);
+        setenv("XBASED_READY_FD", fd, 1);
+    }
+    const pid_t pid = fork();
+    if (pid == 0) {
+        if (rp[0] >= 0) {
+            close(rp[0]);
+        }
+        /* an AppImage run with --appimage-extract-and-run (no FUSE): the
+         * dashboard the same way, or it couldn't mount itself */
+        const char *ad = getenv("APPDIR");
+        if (exe == ai && ad && strstr(ad, "/appimage_extracted_")) {
+            setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
+        }
+        setsid();   /* a session of its own: not ended with the game's */
+        execl(exe, exe, (char *)NULL);
+        _exit(127);
+    }
+    unsetenv("XBASED_READY_FD");
+    if (rp[1] >= 0) {
+        close(rp[1]);
+    }
+    if (pid > 0 && rp[0] >= 0) {
+        wait_next_run((void *)(intptr_t)(rp[0] + 1), (void *)(intptr_t)pid);
+    }
+    if (rp[0] >= 0) {
+        close(rp[0]);
+    }
+#endif
+}
+
+/* asked: the menu's Quit to dashboard (else the window closed while the
+ * menu was up, which ends a game started on its own as before) */
+static void quit_to_dash(SDL_Window *win, bool asked)
 {
     /* straight out: nothing of the run is taken back first (the
      * presenter's swapchain, the paused threads), so nothing can hold the
      * window */
     nc_log("xbased-app", "quit to the dashboard");
+    if (asked && !dash_waiting()) {
+        start_dashboard();
+    }
     if (!g_frame) {
         give_foreground(true);  /* else the frame hands it back (exit_now) */
     }
     SDL_HideWindow(win);
     exit_now(0);
+}
+
+/* the menu's Quit xbased (Interface > Quit from a game: Close xbased): no
+ * dashboard started for a game started on its own, and one waiting for
+ * this game closes too (DASH_EXIT_CLOSE, dash.c wait_child). A launcher
+ * like LaunchBox gets its screen back (#502). */
+static void close_xbased(SDL_Window *win)
+{
+    nc_log("xbased-app", "quit: xbased closes");
+    const bool waited = dash_waiting();
+    if (!g_frame) {
+        give_foreground(true);
+    }
+    SDL_HideWindow(win);
+    exit_now(waited ? DASH_EXIT_CLOSE : 0);
 }
 
 /* The in-game menu: the emulation paused, the menu drawn by the game's own
@@ -1424,9 +2042,13 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
         pads_resync();
         play_pointer_off();
         nc_auto_resync();
-        if (act == DASH_INGAME_QUIT) {
+        if (act == DASH_INGAME_QUIT || act == DASH_INGAME_EXIT) {
             fx_out();
-            quit_to_dash(win);
+            quit_to_dash(win, act == DASH_INGAME_QUIT);
+        }
+        if (act == DASH_INGAME_CLOSE) {
+            fx_out();
+            close_xbased(win);
         }
         if (act == DASH_INGAME_RESTART) {
             fx_out();
@@ -1450,6 +2072,7 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
         } else if (act == DASH_INGAME_LOAD) {
             load_state(slot);
         }
+        live_reload(&global, &game);
         return;
     }
     char pic[MAX_PATH + 32];
@@ -1464,8 +2087,11 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     const int act = dash_ingame(win, g_key, title ? title + 1 : g_disc, pic, &slot, NULL);
     pads_resync();
     remove(pic);
-    if (act == DASH_INGAME_QUIT) {
-        quit_to_dash(win);
+    if (act == DASH_INGAME_QUIT || act == DASH_INGAME_EXIT) {
+        quit_to_dash(win, act == DASH_INGAME_QUIT);
+    }
+    if (act == DASH_INGAME_CLOSE) {
+        close_xbased(win);
     }
     play_pointer_off();   /* the game doesn't use the mouse; the menu may have shown it */
     nc_auto_resync();
@@ -1496,19 +2122,20 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     default:
         break;
     }
+    live_reload(&global, &game);
 }
 
 /* debug.xbased.state ("save:<slot>", "load:<slot>"), as the app's menu would */
 static void state_request_poll(void)
 {
-    static char last[PROP_VALUE_MAX];
+    static char last[NC_PROP_VALUE_MAX];
     static bool primed;
     static unsigned n;
     if (n++ % 30) {
         return;
     }
-    char v[PROP_VALUE_MAX] = "";
-    __system_property_get("debug.xbased.state", v);
+    char v[NC_PROP_VALUE_MAX] = "";
+    nc_prop_get("debug.xbased.state", v);
     if (!primed || !strcmp(v, last)) {
         primed = true;
         snprintf(last, sizeof(last), "%s", v);
@@ -1526,16 +2153,24 @@ static void state_request_poll(void)
 
 /* xbased.log beside the executable: a run the process started again (a
  * title's relaunch, a state loaded) goes on in the same log. */
+
 static void log_setup(bool console, bool again)
 {
     char path[MAX_PATH + 16];
     snprintf(path, sizeof(path), "%sxbased.log", g_data_dir);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(XBASED_UWP)
     if (console && AllocConsole()) {
         freopen("CONOUT$", "w", stdout);
         freopen("CONOUT$", "w", stderr);
     } else {
         freopen(path, again ? "a" : "w", stderr);
+    }
+#elif defined(XBASED_UWP)
+    (void)console;
+    FILE *f = fopen(path, again ? "a" : "w");
+    if (f) {
+        setvbuf(f, NULL, _IONBF, 0);
+        nc_log_set_file(f);
     }
 #else
     (void)console;
@@ -1667,7 +2302,7 @@ static void mods_released(void)
  * when Alt+Tab takes the frame away), else as SDL tracked them. */
 static SDL_Keymod mods_held(SDL_Keymod m)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(XBASED_UWP)
     m &= ~(SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_SHIFT);
     m |= (GetAsyncKeyState(VK_CONTROL) & 0x8000) ? SDL_KMOD_LCTRL : 0;
     m |= (GetAsyncKeyState(VK_MENU) & 0x8000) ? SDL_KMOD_LALT : 0;
@@ -1685,12 +2320,35 @@ static void ff_apply(void)
 {
     const bool on = (g_ff_hold || g_ff_on) && !g_online;
     if (!g_online) {
-        nc_win_prop_set("debug.xbased.uncap", on || g_uncap ? "1" : "0");
+        nc_prop_set("debug.xbased.uncap", on || g_uncap ? "1" : "0");
         char cap[16];
         snprintf(cap, sizeof(cap), "%d", on ? 0 : g_fps_cap);
-        nc_win_prop_set("debug.xbased.fpscap", cap);
+        nc_prop_set("debug.xbased.fpscap", cap);
     }
     hle_present_set_ff(on);
+}
+
+/* The frame rate's counter on or off (its shortcut, #468): its setting
+ * changed where it is set, the game's file if the game has it, else
+ * xbased.ini, so the menu shows it as it is and the next run starts so. */
+static void fps_toggle(void)
+{
+    const bool on = !nc_present_show_fps();
+    Config global, game;
+    cfg_load(&global, cfg_global_path());
+    Config *c = &global;
+    if (g_key[0]) {
+        char path[MAX_PATH + 64];
+        snprintf(path, sizeof(path), "%sgames/%s.ini", g_data_dir, g_key);
+        cfg_load(&game, path);
+        if (cfg_get(&game, "showfps")) {
+            c = &game;
+        }
+    }
+    cfg_set_bool(c, "showfps", on);
+    cfg_save(c);
+    nc_present_set_show_fps(on);
+    nc_log("xbased-app", "frame rate %s", on ? "shown" : "hidden");
 }
 
 static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused, bool minimized)
@@ -1738,6 +2396,9 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
     case IM_HK_MENU:
         ingame_menu(win, paused, minimized);
         break;
+    case IM_HK_FPS:
+        fps_toggle();
+        break;
     case IM_HK_QUIT:
         nc_log("xbased", "quit to the dashboard");
         _exit(0);
@@ -1769,6 +2430,7 @@ static const char k_usage[] =
     "  scale=N              internal resolution (1 to 8)\n"
     "  aspect=auto|4:3|16:9|stretch\n"
     "  upscale=bilinear|fsr, fxaa=0|1, crt=N\n"
+    "  downsample=0|1|2|4   the picture averaged to the console's resolution (times N) first\n"
     "  shaders=hybrid|async|sync\n"
     "  uncap, fpscap=N      the frame rate lifted, up to N a second\n"
     "  online               online mode: the console's frame rate and speed, no mods or cheats\n"
@@ -1855,33 +2517,41 @@ static bool short_options(int *argc, char **argv)
     return true;
 }
 
-/* The environment's HAKUX_ names (before 1.1.3) as their XBASED_ ones, where
- * those are not set themselves. */
-static void env_legacy(void)
+#ifdef XBASED_UWP
+/* The Xbox's entry: the run the one before left (uwp.h), the guest's
+ * addresses held for a game's before anything else (SDL, the app's
+ * window), then SDL runs the app (a CoreWindow) and calls xb_main. */
+static int xb_main(int argc, char *argv[]);
+static int g_uwp_argc;
+static char **g_uwp_argv;
+
+static int SDLCALL uwp_app_main(int argc, char *argv[])
 {
-    char *names[256];
-    unsigned n = 0;
-    for (char **e = environ; e && *e && n < 256; e++) {
-        if (!strncmp(*e, "HAKUX_", 6) && strchr(*e, '=')) {
-            names[n++] = strdup(*e);
-        }
-    }
-    for (unsigned i = 0; i < n; i++) {
-        char *eq = strchr(names[i], '=');
-        char name[160];
-        *eq = 0;
-        snprintf(name, sizeof(name), "XBASED_%s", names[i] + 6);
-        if (!getenv(name)) {
-            setenv(name, eq + 1, 0);
-        }
-        free(names[i]);
-    }
+    (void)argc;
+    (void)argv;
+    uwp_app_started();
+    return xb_main(g_uwp_argc, g_uwp_argv);
 }
 
 int main(int argc, char *argv[])
 {
-    env_legacy();
-#ifdef _WIN32
+    char **next = NULL;
+    const int n = uwp_next_run(argc > 0 ? argv[0] : "xbased", &next);
+    /* (a start from the console's menu: no arguments of ours, only the
+     * app's activation, -ServerName:App.AppX...mca, no disc) */
+    g_uwp_argc = n > 0 ? n : argc > 1 ? 1 : argc;
+    g_uwp_argv = n > 0 ? next : argv;
+    /* (the dashboard's too: its game runs in this process, dash_uwp_go) */
+    nc_vm_reserve_early();
+    return SDL_RunApp(g_uwp_argc, g_uwp_argv, uwp_app_main, NULL);
+}
+
+static int xb_main(int argc, char *argv[])
+#else
+int main(int argc, char *argv[])
+#endif
+{
+#if defined(_WIN32) && !defined(XBASED_UWP)
     if (argc > 1 && !strcmp(argv[1], "frame")) {
         return nc_frame_main(argc, argv);      /* the game's frame (win_frame.h) */
     }
@@ -1945,6 +2615,11 @@ int main(int argc, char *argv[])
     nc_win_mods_cleanup(g_exe_dir);     /* what an update took away (win_mods.h) */
 
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef XBASED_UWP
+    /* SDL3-uwp's one joystick driver, Windows.Gaming.Input: off unless asked
+     * (no controller worked on the console) */
+    SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "1");
+#endif
 #ifdef _WIN32
     /* SDL's own PS3 drivers, off on Windows unless asked: the DualShock 3
      * through Sony's driver (sixaxis.sys) or DsHidMini, its buttons'
@@ -1961,6 +2636,16 @@ int main(int argc, char *argv[])
         fatal_box("xbased", SDL_GetError());
         return 1;
     }
+#ifdef XBASED_UWP
+    /* the app's activation comes as an event: SDL activates its CoreWindow
+     * (the console's splash screen goes) only as events are taken. Taken
+     * here, before anything waits (the dashboard's sound device opening
+     * waited for good with the splash screen up). */
+    for (int i = 0; i < 20; i++) {
+        SDL_PumpEvents();
+        SDL_Delay(5);
+    }
+#endif
     {
         char db[MAX_PATH + 32];
         snprintf(db, sizeof(db), "%sgamecontrollerdb.txt", g_exe_dir);
@@ -1990,9 +2675,35 @@ int main(int argc, char *argv[])
             char exe[MAX_PATH];
             GetModuleFileNameA(NULL, exe, sizeof(exe));
             const int r = dash_run(dw, exe);
+#ifdef XBASED_UWP
+            const char *go_extra = NULL;
+            if (dash_uwp_go(&disc, &go_extra)) {
+                /* the game chosen there, in this process: the options again
+                 * as the dashboard left them, its window the game's */
+                nc_log("xbased-app", "---- the game, in the dashboard's process");
+                g_nargs = 0;
+                g_ncmdline = 0;
+                read_ini();
+                g_ncfg_args = g_nargs;
+                if (go_extra) {
+                    add_arg(go_extra);
+                    g_cmdline[g_ncmdline++] = strdup(go_extra);
+                }
+                g_dash_win = dw;
+            } else {
+                /* the Xbox: xbased's Exit closes the app now, SDL left as it
+                 * is (the window's end, SDL_Quit and the return after them
+                 * left the process waiting behind a black screen) */
+                fflush(NULL);
+                uwp_note_clear();
+                uwp_exit();
+                TerminateProcess(GetCurrentProcess(), (UINT)r);
+            }
+#else
             SDL_DestroyWindow(dw);
             SDL_Quit();
             return r;
+#endif
         }
     }
     static char nbd_marker[MAX_PATH + 32];
@@ -2063,7 +2774,6 @@ int main(int argc, char *argv[])
         }
     }
     nc_io_set_hdd_root(hdd);
-    setenv("XBASED_HLE_MODE", "replace", 0);
     {
         char base[1100];
         snprintf(base, sizeof(base), "%s/../hle", hdd);
@@ -2141,10 +2851,14 @@ int main(int argc, char *argv[])
             nc_present_set_fxaa(atoi(a + 5) != 0);
         } else if (!strncmp(a, "upscale=", 8)) {
             nc_present_set_upscale(nc_upscale_from_name(a + 8));
+        } else if (!strncmp(a, "downsample=", 11)) {
+            nc_present_set_down(atoi(a + 11));
         } else if (!strncmp(a, "crt=", 4)) {
-            hle_present_set_crt(atoi(a + 4));
+            presets_set(a + 4, NULL);
+        } else if (!strncmp(a, "signal=", 7)) {
+            presets_set(NULL, a + 7);
         } else if (!strncmp(a, "vsync=", 6)) {
-            hle_present_set_vsync(atoi(a + 6) != 0);
+            hle_present_set_vsync(atoi(a + 6));
         } else if (!strncmp(a, "volume=", 7)) {
             g_volume = atoi(a + 7) / 100.0f;
             nc_audio_set_volume(g_volume);
@@ -2159,6 +2873,7 @@ int main(int argc, char *argv[])
     } else {
         nc_win_mods_prepare(g_exe_dir, g_disc_fd, g_args, g_nargs);
     }
+    g_cap_own = opt.fps_cap;
     if (opt.uncap && opt.fps_cap <= 0 && g_maxfps != 0) {
         /* uncapped with no limit of the game's own: the global one, never
          * under 60 (games without a frame cap of their own ran at hundreds) */
@@ -2167,6 +2882,15 @@ int main(int argc, char *argv[])
     nc_options_apply(&opt);
     g_uncap = opt.uncap;
     g_fps_cap = opt.fps_cap;
+    live_baseline();
+    {
+        /* a reload's state (reload_start): gone once this run plays */
+        const char *ls = opt_value("loadstate");
+        const size_t ln = ls ? strlen(ls) : 0;
+        if (ln > 11 && !strcmp(ls + ln - 11, "/reload.hxs")) {
+            snprintf(g_reload_tmp, sizeof(g_reload_tmp), "%s", ls);
+        }
+    }
     nc_present_set_widescreen(opt.video >= 0 && (opt.video & NC_VIDEO_WIDESCREEN));
     nc_log("xbased-app", "native core: disc %s, hdd %s%s", g_disc, hdd, opt.uncap ? ", frame rate uncapped" : "");
 
@@ -2181,8 +2905,15 @@ int main(int argc, char *argv[])
     const SDL_WindowFlags vk_flag = SDL_WINDOW_VULKAN; /* SDL_Vulkan_CreateSurface's (swapchain.c) */
 #endif
     const SDL_WindowFlags hidden = SDL_WINDOW_HIDDEN;   /* shown inside the frame, or on its own below */
+#ifdef XBASED_UWP
+    /* (after the dashboard: its window, the console's one) */
+    SDL_Window *win = g_dash_win ? g_dash_win
+                                 : SDL_CreateWindow(wtitle, 1280, 960,
+                                                    vk_flag | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | hidden);
+#else
     SDL_Window *win = SDL_CreateWindow(wtitle, 1280, 960,
                                        vk_flag | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | hidden);
+#endif
     if (!win) {
         fatal_box("xbased", SDL_GetError());
         return 1;
@@ -2208,6 +2939,9 @@ int main(int argc, char *argv[])
             }
             nc_frame_adopt(g_frame, win, wtitle, g_frame_hidden);
             dash_set_fullscreen_hook(frame_fullscreen);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+            dash_set_front_hook(menu_front);
+#endif
             nc_log("xbased-app", "window: inside the session's frame");
         }
     }
@@ -2227,9 +2961,20 @@ int main(int argc, char *argv[])
         SDL_ShowWindow(win);
     }
     ptr_install(win);   /* xbased's pointer (pointer.h) */
+#ifdef XBASED_UWP
+    g_play_win = win;
+    ptr_hide(win);      /* the game doesn't use the mouse; it shows as the mouse moves (play_pointer) */
+    SDL_PropertiesID props = SDL_GetWindowProperties(win);
+#ifdef XBASED_UWP
+    g_nw.hwnd = uwp_core_window(win);   /* Dozen's surface takes the CoreWindow (vk/swapchain.c) */
+#else
+    g_nw.hwnd = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+#endif
+#else
     SDL_HideCursor();   /* the game doesn't use the mouse; it shows as the mouse moves (play_pointer) */
     SDL_PropertiesID props = SDL_GetWindowProperties(win);
     g_nw.hwnd = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
+#endif
     g_nw.hinstance = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER, NULL);
     g_nw.sdl_window = win;
     int pw = 0, ph = 0;
@@ -2286,6 +3031,11 @@ int main(int argc, char *argv[])
 #endif
 #if defined(__x86_64__) || (defined(__aarch64__) && defined(__linux__))
     nc_core_fault_install(&g_core);
+#ifdef XBASED_UWP
+    if (g_dash_win) {
+        pads_resync();  /* the controllers the dashboard had: their events taken there */
+    }
+#endif
 #endif
     pads_changed();
 
@@ -2304,6 +3054,9 @@ int main(int argc, char *argv[])
             switch (ev.type) {
             case SDL_EVENT_QUIT:
                 quit = true;
+#ifdef XBASED_UWP
+                g_uwp_closed = true;    /* the console closed the app */
+#endif
                 break;
             case SDL_EVENT_KEY_DOWN: {
                 if (ev.key.repeat) {
@@ -2325,7 +3078,8 @@ int main(int argc, char *argv[])
                 }
                 for (int h = 0; h < IM_HOTKEYS; h++) {
                     const uint8_t need = g_map.hk_mod[h];
-                    if (ev.key.key == g_map.hotkey[h] && (held & 3) == (need & 3) && (!(need & 4) || (held & 4))) {
+                    if (ev.key.key == g_map.hotkey[h] && g_map.hotkey[h] != SDLK_UNKNOWN && (held & 3) == (need & 3) &&
+                        (!(need & 4) || (held & 4))) {
                         if (need & 3) {
                             g_hk_eaten[ev.key.scancode] = true;   /* the game doesn't get the key */
                             g_hk_any_eaten = true;
@@ -2337,7 +3091,7 @@ int main(int argc, char *argv[])
                 break;
             }
             case SDL_EVENT_KEY_UP:
-                if (ev.key.key == g_map.hotkey[IM_HK_TURBO]) {
+                if (ev.key.key == g_map.hotkey[IM_HK_TURBO] && ev.key.key != SDLK_UNKNOWN) {
                     hotkey_do(win, IM_HK_TURBO, false, 1, &paused, minimized);
                 }
                 break;
@@ -2346,6 +3100,9 @@ int main(int argc, char *argv[])
                  * alone, a tap: on its release, nothing else pressed), the
                  * touchpad, Share, Back with a button; and the menu with
                  * Back and Start */
+                if (!g_front && g_map.bg_ignore) {
+                    break;      /* another program's (#592) */
+                }
                 SDL_Gamepad *gp = SDL_GetGamepadFromID(ev.gbutton.which);
                 const int b = im_face(ev.gbutton.button);   /* as its label says (pad.face) */
                 int code = IM_HKP_NONE;
@@ -2419,17 +3176,9 @@ int main(int argc, char *argv[])
                 nc_audio_set_paused(paused || minimized);
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
-                focused = true;
-                nc_audio_set_volume(g_volume);
-                mods_released();
-                break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
-                focused = false;
-                mouse_hold(false);
+                focused = ev.type == SDL_EVENT_WINDOW_FOCUS_GAINED;   /* (run_front, below) */
                 mods_released();
-                if (g_mute_bg) {
-                    nc_audio_set_volume(0);
-                }
                 break;
             case SDL_EVENT_MOUSE_MOTION:
                 if (g_mgrab && SDL_GetWindowRelativeMouseMode(win)) {
@@ -2440,7 +3189,7 @@ int main(int argc, char *argv[])
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 if (g_mgrab) {
                     g_mbuttons |= SDL_BUTTON_MASK(ev.button.button);
-                } else if (g_map.mouse_stick && focused && !paused) {
+                } else if (g_map.mouse_stick && g_front && !paused) {
                     g_mgrab_win = win;
                     mouse_hold(true);       /* the click that takes it isn't the game's */
                     break;
@@ -2472,6 +3221,24 @@ int main(int argc, char *argv[])
                 nc_log("xbased-app", "player %d's controller disconnected: the menu opens", p);
                 dash_ingame_notice(msg);
                 ingame_menu(win, &paused, minimized);
+            }
+        }
+        {
+            /* the window in front or behind another (run_front): the mouse
+             * let go, the sound off if asked, a Guide tap forgotten */
+            const bool front = run_front(focused);
+            if (front != g_front) {
+                g_front = front;
+                mods_released();
+                if (front) {
+                    nc_audio_set_volume(g_volume);
+                } else {
+                    mouse_hold(false);
+                    g_guide_alone = false;
+                    if (g_mute_bg) {
+                        nc_audio_set_volume(0);
+                    }
+                }
             }
         }
         update_pads(focused);
@@ -2510,10 +3277,11 @@ int main(int argc, char *argv[])
             }
         }
         overlay_tick();
+        reload_poll();
         if (minimized || g_nw.width <= 0 || !nc_present_frame(&g_nw)) {
             SDL_Delay(8); /* nothing to wait for the display on */
         }
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(XBASED_UWP)
         if (g_frame && !IsWindow((HWND)g_frame)) {
             /* the frame's window went (its process fell), this run's with it:
              * not left running unseen, back to the dashboard */

@@ -1,6 +1,6 @@
 /*
- * xbased native core — a run's options (options.h), shared by the app's front
- * end (native/app/app_main.c) and xboxrun (native/run/xboxrun.c).
+ * xbased native core — a run's options (options.h), from the app's front end
+ * (native/app/win_main.c).
  */
 #include "native/core/options.h"
 #include "native/core/core.h"
@@ -101,6 +101,13 @@ bool nc_option(NcOptions *o, const char *arg)
         } else {
             unsetenv("NC_VOICE");
         }
+    } else if ((v = value(arg, "mu="))) {
+        /* a memory unit in player 1's controller (dev/xmu.c), read at boot */
+        if (atoi(v) != 0) {
+            setenv("NC_MU", "1", 1);
+        } else {
+            unsetenv("NC_MU");
+        }
     } else if ((v = value(arg, "video="))) {
         o->video = (int64_t)strtoul(v, NULL, 16);
     } else if ((v = value(arg, "avpack="))) {
@@ -127,9 +134,9 @@ bool nc_option(NcOptions *o, const char *arg)
     } else if ((v = value(arg, "langfixed="))) {
         nc_kernel_set_language_fixed(atoi(v) != 0);     /* the game's own: kept on any disc */
     } else if ((v = value(arg, "clock="))) {
-        nc_kernel_set_clock(strtoll(v, NULL, 10));  /* none: the phone's time */
+        nc_kernel_set_clock(strtoll(v, NULL, 10));  /* none: the computer's time */
     } else if ((v = value(arg, "tz="))) {
-        nc_kernel_set_time_zone(atoi(v));           /* none: the phone's zone */
+        nc_kernel_set_time_zone(atoi(v));           /* none: the computer's zone */
     } else {
         return false;
     }

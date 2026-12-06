@@ -1,8 +1,8 @@
 /*
  * xbased native core, app front end — presenting the HLE GPU's front image.
  *
- * Once per display refresh the window's thread hands its Android window to
- * the HLE GPU's presenter (hw/xbox/hle/vk/swapchain.h), which draws the
+ * Once per display refresh the window's thread hands its window to the HLE
+ * GPU's presenter (hw/xbox/hle/vk/swapchain.h), which draws the
  * front frame into it through a Vulkan swapchain: here, the frame's place in
  * the window (letterboxed to the chosen shape) and the anti-aliasing chosen
  * (nc_present_set_fxaa, nc_present_set_upscale).
@@ -13,7 +13,7 @@
 #include "hw/xbox/hle/vk/swapchain.h"
 
 #include <string.h>
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
 #include <time.h>
 
@@ -23,6 +23,7 @@ static int g_overscan;          /* percent: > 0 the edges cut off, < 0 a border 
 static int g_crop_h, g_crop_v;  /* console pixels off each side, off the top and bottom */
 static bool g_fxaa;
 static int g_upscale = NC_UPSCALE_BILINEAR;
+static int g_down;              /* downsampling: the console's resolution times it (0 off) */
 static bool g_shown;
 
 /* Frame rate from the HLE GPU's presented frames. */
@@ -44,10 +45,16 @@ void nc_present_set_show_fps(bool on)
     g_show_fps = on;
 }
 
+bool nc_present_show_fps(void)
+{
+    return g_show_fps;
+}
+
 int nc_upscale_from_name(const char *v)
 {
     return v && (!strcmp(v, "fsr") || !strcmp(v, "sgsr")) ? NC_UPSCALE_FSR
            : v && !strcmp(v, "nearest")                     ? NC_UPSCALE_NEAREST
+           : v && !strcmp(v, "integer")                     ? NC_UPSCALE_INTEGER
                                                             : NC_UPSCALE_BILINEAR;
 }
 
@@ -55,7 +62,8 @@ bool nc_present_init(void)
 {
     hle_disp_gamma_by_consumer(true); /* before the core starts: frames come without it */
     nc_log("xbased-app", "present: Vulkan; FXAA %s, upscaling %s", g_fxaa ? "on" : "off",
-           g_upscale == NC_UPSCALE_FSR ? "FSR" : g_upscale == NC_UPSCALE_NEAREST ? "nearest" : "bilinear");
+           g_upscale == NC_UPSCALE_FSR ? "FSR" : g_upscale == NC_UPSCALE_NEAREST ? "nearest" :
+           g_upscale == NC_UPSCALE_INTEGER ? "integer" : "bilinear");
     return true;
 }
 
@@ -67,6 +75,11 @@ void nc_present_set_fxaa(bool on)
 void nc_present_set_upscale(int mode)
 {
     g_upscale = mode;
+}
+
+void nc_present_set_down(int k)
+{
+    g_down = k == 1 || k == 2 || k == 4 ? k : 0;
 }
 
 void nc_present_set_aspect(int mode)
@@ -158,10 +171,11 @@ static void debug_poll(void)
     if (n++ % 64) {
         return;
     }
-    char v[PROP_VALUE_MAX] = "";
+    char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.present", v);
     g_dbg.fxaa = strstr(v, "nofxaa") ? 0 : strstr(v, "fxaa") ? 1 : -1;
     g_dbg.upscale = strstr(v, "fsr")        ? NC_UPSCALE_FSR
+                    : strstr(v, "integer")  ? NC_UPSCALE_INTEGER
                     : strstr(v, "nearest")  ? NC_UPSCALE_NEAREST
                     : strstr(v, "bilinear") ? NC_UPSCALE_BILINEAR
                                             : -1;
@@ -284,7 +298,6 @@ static void wait_next_vsync(void)
  * 120 Hz), the presents keep to the vsyncs as before: shown as they came
  * there, they were a little less even (0.8 to 1.1 ms of jitter, 0.7 to
  * 0.95 before). */
-#ifdef NC_DESKTOP
 static void wait_next_frame(uint32_t seen)
 {
     const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(now);
@@ -292,35 +305,22 @@ static void wait_next_frame(uint32_t seen)
     const int ms = until > now ? (int)((until - now + 999999ull) / 1000000ull) : 1;
     hle_disp_wait_front(seen, ms);
 }
-#else
-static void wait_next_frame(uint32_t seen)
-{
-    (void)seen;
-}
-#endif
 
-bool nc_present_frame(struct ANativeWindow *win)
+bool nc_present_frame(HleWindow *win)
 {
-#ifdef NC_DESKTOP
     const uint32_t fronts = hle_disp_fronts();     /* before the look: one coming meanwhile ends the wait */
-#else
-    const uint32_t fronts = 0;
-#endif
     count_frames();
     debug_poll();
     const bool fxaa = g_dbg.fxaa < 0 ? g_fxaa : g_dbg.fxaa != 0;
     const int upscale = g_dbg.upscale < 0 ? g_upscale : g_dbg.upscale;
     /* what places and filters the frame, beside it and the window */
     const uint64_t key = (uint64_t)fxaa | (uint64_t)upscale << 1 | (uint64_t)g_dbg.average << 4 |
-                         (uint64_t)g_widescreen << 5 | (uint64_t)(uint32_t)g_aspect << 8 |
+                         (uint64_t)g_widescreen << 5 | (uint64_t)(g_down == 4 ? 3 : g_down) << 6 |
+                         (uint64_t)(uint32_t)g_aspect << 8 |
                          (uint64_t)(uint32_t)(g_overscan + 64) << 16 | (uint64_t)(uint32_t)g_crop_h << 24 |
                          (uint64_t)(uint32_t)g_crop_v << 32 | (uint64_t)(nc_dev_nv2a_av_mode() >> 16) << 40 |
                          (uint64_t)nc_dev_nv2a_av_title() << 56;
-#ifdef NC_DESKTOP
     const bool as_they_come = !nc_dev_nv2a_vblank_locked() || nc_dev_nv2a_vblank_timed();
-#else
-    const bool as_they_come = false;
-#endif
     if (!g_tween_t0 && hle_present_unchanged(win, key)) {
         if (as_they_come) {
             wait_next_frame(fronts);
@@ -347,9 +347,17 @@ bool nc_present_frame(struct ANativeWindow *win)
         float kx, ky;
         growth(&kx, &ky);
         hle_present_set_clip(kx > 1.0f ? sx / kx : 1.0f, ky > 1.0f ? sy / ky : 1.0f);
+        hle_present_set_growth(kx, ky);
         __atomic_store_n(&g_shown, true, __ATOMIC_RELAXED);
     }
     hle_present_set_osd(g_show_fps ? (g_fps > 0 ? g_fps : 0.01f) : 0);
-    hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, key);
+    hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
+#ifdef XBASED_UWP
+    static uint32_t s_fronts;
+    if (fronts != s_fronts) {
+        s_fronts = fronts;
+        nc_vsync_presented(now_ns());   /* a new frame's (its lead after its vblank) */
+    }
+#endif
     return true;
 }

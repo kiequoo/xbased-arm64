@@ -14,6 +14,7 @@
 
 typedef struct In {
     bool up, down, left, right, ok, back, x, y, lb, rb, start;
+    bool ls, rs;            /* the sticks clicked (L3, R3) */
     bool lt, rt;            /* the triggers pulled (Z, C) */
     bool view;              /* the gamepad's View button (V) */
     bool find;              /* F3, Ctrl+F */
@@ -34,7 +35,7 @@ typedef struct In {
 enum Screen {
     SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS, SCR_CONTROLS,
     SCR_REMAP, SCR_MEMORY, SCR_MEMORY_TITLE, SCR_ONLINE, SCR_ABOUT, SCR_INGAME, SCR_INGAME_SLOTS, SCR_STICKS,
-    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_COUNT
+    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_COUNT
 };
 
 typedef struct Dash {
@@ -62,14 +63,20 @@ typedef struct Dash {
     struct { bool on; int top, sp, tab, sel; const char *key; } toast_row;
     char exe[1024];
     bool quit;
-    /* remapping: the input being bound */
+    /* remapping: the input being bound; a run of them (the Duke's screen:
+     * a stick's four ways, all of them), the one at and what the last took
+     * (a key or a pad element still held isn't taken for the next) */
     int remap_target;
     double remap_since;
+    int remap_queue[32], remap_qn, remap_qi;
+    SDL_Keycode remap_last_key;
+    int remap_last_pad;
     /* text entry */
-    char *edit_buf;
-    size_t edit_cap;
     const char *edit_key;
     char edit_tmp[256];
+    size_t edit_cur;            /* the caret: a byte of edit_tmp */
+    float edit_sx;              /* the text's start in its field (scrolled to the caret) */
+    double edit_t;              /* the last key typed: the caret shown steady after it */
     bool typing;                /* a text field takes the letters: they don't move or press */
 } Dash;
 
@@ -117,6 +124,13 @@ void list_heading(List *l, const char *title);
 bool list_row_icon(List *l, UiTex *icon, const char *label, const char *sub, const char *value, int *delta);
 void list_end(List *l);
 bool list_selected(const List *l);   /* the last row is the selected one */
+/* The next row: LIST_OFF can't change (greyed, its arrows gone), or
+ * LIST_OFF_VALUE its value can't be had (greyed); help: its help instead
+ * of the option's (why), 0 none. */
+enum { LIST_ON, LIST_OFF, LIST_OFF_VALUE };
+void list_next_off(int how, enum UiStr help);
+/* the dashboard's window (the display it's on) */
+SDL_Window *dash_win(void);
 
 /* The selected row's help under the list (#336): the option rows give
  * their own (opt_*), a screen's other rows dash_help; when: in a game's
@@ -132,6 +146,12 @@ float dash_list_h(float y, float row_h);
 /* settings rows over D.global or (editing a game) D.game */
 void opt_choice(List *l, enum UiStr label, const char *key, const char *const *vals, const char *const *names, int n,
                 const char *def);
+/* ... with values that can't be had now (avail[i] false): shown greyed when
+ * stepped on, their help why, the setting left as it was */
+void opt_choice_avail(List *l, enum UiStr label, const char *key, const char *const *vals, const char *const *names,
+                      int n, const char *def, const bool *avail, enum UiStr why);
+/* the next opt_choice, a game's: unset, it shows the game's own default v */
+void opt_next_game_default(const char *v);
 void opt_bool(List *l, enum UiStr label, const char *key, bool def, bool flag_style);
 void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int step, int def, const char *unit);
 void opt_videoflag(List *l, enum UiStr label, unsigned bit);
@@ -153,7 +173,11 @@ void scr_remap(void);
 void scr_sticks(void);
 void scr_triggers(void);
 void scr_memory(void);
+void dash_import_poll(void);            /* xemu's saves, a memory unit's image: a file chosen, the outcome */
+void dash_mu_rows(List *l);             /* Settings > Controls: a memory unit's image in, the unit out (#533) */
+void dash_mu_sync(void);                /* the linked image and the unit made the same (#583) */
 void scr_memory_title(void);
+void scr_game_saves(void);              /* a game's saves, from its page (#563) */
 void scr_online(void);
 void scr_game_settings(void);
 void scr_mods(void);
@@ -172,6 +196,10 @@ void dash_find_next_view(void);
 /* The search screen pushed; typing: the keyboard up at once */
 void dash_find_open(bool typing);
 void dash_find_clear(void);    /* no search, no filters */
+bool dash_find_custom(void);    /* the games in the user's own order (#575) */
+/* The Games screen's order to change (the user's own): a game picked up,
+ * moved and put down there */
+void dash_games_reorder(void);
 void scr_find(void);
 /* The on-screen keyboard (dash_find.c) at (x, y), keys of ks, typing into
  * buf (cap) by the input given; true when Done is pressed. dash_text_type
@@ -179,6 +207,36 @@ void scr_find(void);
 bool dash_osk(float x, float y, float ks, const In *in, char *buf, size_t cap);
 void dash_text_type(char *buf, size_t cap, const char *s);
 void dash_text_rub_out(char *buf);
+/* A text field typed into in place (a game's name, an address): its key in
+ * D.edit_key, the text in D.edit_tmp, the caret at D.edit_cur (dash.c).
+ * dash_edit_begin starts it (the caret at the end), dash_edit_end ends it;
+ * dash_edit_type and dash_edit_rub_out type and delete at the caret,
+ * dash_edit_keys takes a keyboard's typing and keys (the arrows, Home, End,
+ * Backspace, Delete; Ctrl a word); dash_edit_row is the field's row
+ * (list_row's), the text and its caret as its value, a click placing the
+ * caret: true when chosen (Enter). */
+void dash_edit_begin(const char *key, const char *text);
+void dash_edit_end(void);
+void dash_edit_type(const char *s);
+void dash_edit_rub_out(void);
+void dash_edit_left(void);
+void dash_edit_right(void);
+void dash_edit_keys(void);
+bool dash_edit_row(List *l, const char *label);
+/* D.edit_tmp drawn from x, w wide, at ty, with its caret (scrolled to it;
+ * right: kept at the right while it fits) */
+void dash_edit_draw(float x, float w, float ty, float size, bool right);
+#ifdef XBASED_UWP
+/* The Xbox's text fields (an address, a game's name): no keyboard comes up
+ * there for a gamepad, so one on the screen, in a panel over it. While a
+ * field is edited its screen takes the input first (dash_text_take: D.in
+ * into *in, its presses gone from D.in, typed text kept), then after its
+ * list draws the panel with it: true when it's done (Done, B, Enter), the
+ * text in buf (cap) kept. Its hints are the screen's to draw (the keys'). */
+void dash_text_take(In *in);
+bool dash_text_panel(const In *in, const char *label);     /* (D.edit_tmp's) */
+void dash_text_hints(const In *in);
+#endif
 /* The cover picker (dash_cover.c): box art to choose for g, by its name or
  * a search, or a picture file of the user's (dash_cover_from_file, dash.c's
  * file dialog, once the picker is closed). */
@@ -191,6 +249,13 @@ void dash_cover_from_file(void);
  * "png;jpg", NULL any) and hands it to cb as a file dialog would. */
 void dash_browse_games(void);
 void dash_browse_file(const char *title, const char *exts, SDL_DialogFileCallback cb, void *ud);
+void dash_browse_folder(const char *title, SDL_DialogFileCallback cb, void *ud);
+#ifdef XBASED_UWP
+/* the drives looked at behind, ahead of the first browse (the Xbox's broker is slow) */
+void dash_browse_warm(void);
+#endif
+/* the custom soundtracks made again from the folder set (soundtracks.c), on their thread */
+void dash_soundtracks_sync(void);
 void scr_browse(void);
 /* a game file started without adding it to the library: one chosen, or
  * dropped on the window; dash_take_folder starts it from the UI's thread */
@@ -200,6 +265,14 @@ void dash_take_folder(void);
 
 /* the game's files */
 void game_cfg_path(const LibGame *g, char *out, size_t n);
+/* the controls on the Duke's picture (dash_pad.c, #455) */
+void scr_padmap(void);
+void pad_draw_target(float cx, float top, float w, int input);
+void pad_forget(void);  /* its textures, before the interface goes */
+/* player p's controller as a game gives it (win_main.c player_pad): its
+ * device (ImMap's: -2 none, -1 the keyboard, 0 auto: the p-th plugged in,
+ * k the k-th), NULL for none or the keyboard */
+SDL_Gamepad *dash_player_pad(int p, int device);
 void states_dir(const LibGame *g, char *out, size_t n);
 void launch_game(LibGame *g, const char *extra);
 /* The Xbox dashboard on the hard disk's C: drive (xboxdash.xbe), run with

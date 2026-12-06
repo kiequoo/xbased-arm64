@@ -21,7 +21,7 @@ typedef struct Buf {
     bool overflow;
 } Buf;
 
-static void put(Buf *b, const char *fmt, ...)
+static __attribute__((format(printf, 2, 3))) void put(Buf *b, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -36,7 +36,6 @@ static void put(Buf *b, const char *fmt, ...)
 }
 
 bool g_hle_push_ssbo;                   /* ff.h */
-bool g_hle_glsl_zw;                     /* ff.h */
 bool g_hle_glsl_zclamp;                 /* ff.h */
 bool g_hle_glsl_fixed;                  /* ff.h */
 
@@ -131,14 +130,14 @@ size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap)
     for (unsigned s = 0; s < k->ntex && s < HLE_FF_STAGES; s++) {
         put(&b, "layout(location = %u) out vec4 vTex%u;\n", 2 + s, s);
     }
-    put(&b, "layout(location = 6) out float vFog;\n");
+    put(&b, "layout(location = 6) out float vFog;\n" HLE_SNAP_OUT_GLSL);
     if (k->wbuf) {      /* W-buffering: the clip w for the pixel stage's depth */
         put(&b, "layout(location = 9) out float vW;\n");
     }
     if (xf) {
         put(&b, "mat4 m4(int i) { return mat4(f[i], f[i + 1], f[i + 2], f[i + 3]); }\n");
     }
-    put(&b, "void main() {\n");
+    put(&b, "void main() {\n  vSnap = vec4(0.0);\n");
     if (normal && k->cmp_normal) {
         /* CMP: x, y 11 bits, z 10 bits, signed normalized (the dword is
          * often only 2-byte aligned: two 16-bit halves) */
@@ -203,7 +202,8 @@ size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap)
                     "f[%u].z * d * d, 1e-12));\n", P, P + 1, P + 1, P + 1);
         }
         put(&b, "    gl_PointSize = clamp(ps, f[%u].y, f[%u].z) * f[%u].w *\n"
-                "                   float(max((pc.flags >> 16) & 255u, 1u)); }\n", P, P, P + 1);
+                "                   float(max((pc.flags >> 16) & 255u, 1u)) * " HLE_POINT_AA_GLSL "; }\n",
+            P, P, P + 1);
     }
     /* lighting (D3D8 fixed function) */
     if (xf && k->lighting) {
@@ -328,9 +328,6 @@ size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap)
     if (k->zclamp && g_hle_glsl_zclamp) {
         put(&b, HLE_ZCLAMP_GLSL);
     }
-    if (g_hle_glsl_zw) {
-        put(&b, HLE_ZW_NUDGE_GLSL);
-    }
     put(&b, "%s}\n", k->wbuf ? "  vW = gl_Position.w;\n" : "");
     return b.overflow ? 0 : b.len;
 }
@@ -436,7 +433,7 @@ static void op(Buf *b, unsigned s, uint32_t o, uint32_t a0, uint32_t a1, uint32_
         put(b, "("); A0; put(b, " + "); A1; put(b, " * "); A2; put(b, ")"); break;
     case TOP_LERP:
         put(b, "mix("); A2; put(b, ", "); A1; put(b, ", "); A0; put(b, ")"); break;
-    default:                            /* BUMPENVMAP*: P4 (texture modes) */
+    default:                            /* BUMPENVMAP*: the texture modes' */
         put(b, "%s", s ? "cur" : "vDiffuse");
         break;
     }
@@ -498,7 +495,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
     put(&b, "layout(location = 1) %sin vec4 vSpecular;\n", interp);
     for (unsigned s = 0; s < k->nstages; s++) {
         if (k->st[s].texture) {
-            put(&b, "layout(location = %u) in vec4 vTex%u;\n", 2 + s, s);
+            put(&b, "layout(location = %u) in vec4 vTex%ui;\n", 2 + s, s);
         }
     }
     if (k->fog) {
@@ -507,15 +504,22 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
     if (k->wbuf) {
         put(&b, HLE_WBUF_IN_GLSL);
     }
-    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL);
-    if (k->sblend || (k->fbfetch & ~HLE_FB_ZEQ)) {
+    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
+    if (k->sblend || k->fbfetch) {
         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
                 "uniform subpassInput uFb;\n");
     }
-    if (k->fbfetch & HLE_FB_ZEQ) {
-        put(&b, HLE_ZEQ_DECL_GLSL);
-    }
     put(&b, "void main() {\n  vec4 cur = vDiffuse, tmp = vec4(0.0), r;\n");
+    /* a 2D draw's coordinates where the vertices were, read at the console
+     * pixel's centre (ff.h), before any stage can discard; any other draw's
+     * as they come */
+    for (unsigned s = 0; s < k->nstages; s++) {
+        if (k->st[s].texture && k->two_d) {
+            put(&b, "  vec4 vTex%u = snap2d(%uu, unsnap(vTex%ui));\n", s, s, s);
+        } else if (k->st[s].texture) {
+            put(&b, "  vec4 vTex%u = vTex%ui;\n", s, s);
+        }
+    }
     if (k->wbuf) {
         put(&b, HLE_WBUF_CALC_GLSL);
     }
@@ -538,9 +542,13 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
                         "uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0)) /\n"
                         "      ((pc.flags & %uu) != 0u ? float(pc.flags >> 24) : 1.0);\n",
                     s, s, 1u << s, s, s, 256u << s);
+                /* a point-sampled stage a 256th of a texel on (ff.h HLE_TEX_NEAREST) */
+                put(&b, "  if ((pc.tex[%u] & 0x80000000u) != 0u) uv%u += (1.0 / 256.0) / vec2(textureSize("
+                        "sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0));\n",
+                    s, s, s);
             }
             put(&b, "  vec4 t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
-                    "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u);\n",
+                    "uSmp[nonuniformEXT((pc.tex[%u] >> 16) & 0x7FFFu)]), uv%u);\n",
                 s, s, s, s);
             if (st->alpha_kill) {               /* D3DTSS_ALPHAKILL */
                 put(&b, "  if (t%u.a == 0.0) discard;\n", s);
@@ -586,11 +594,10 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
         put(&b, "  cur.rgb = mix(unpackUnorm4x8(pc.fog_color).zyx, cur.rgb, fogf);\n");
     }
     if (k->alpha_test && k->alpha_func < 8) {
-        put(&b, "  { float a = cur.a, r = pc.alpha_ref; if (!(%s)) discard; }\n",
+        /* bytes, as psh.c's */
+        put(&b, "  { float a = floor(cur.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"
+                "    if (!(%s)) discard; }\n",
             k_cmp[k->alpha_func]);
-    }
-    if (k->fbfetch & HLE_FB_ZEQ) {
-        put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     put(&b, "  oColor = %s;\n", k->out_bgra ? "cur.bgra" : "cur");
     if (k->sblend) {

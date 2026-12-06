@@ -40,6 +40,7 @@ typedef struct HleGplDesc {
     const VkPipelineRenderingCreateInfo *ri;      /* its pNext: none */
     const void *pre_next;           /* the pre-rasterization part's own chain (discard rectangles), or NULL */
     VkPipelineLayout layout;
+    VkPipelineCreateFlags out_flags;    /* the output part's (and the link's): a feedback loop's */
     HlePbResult (*make)(void *ctx, unsigned which, VkPipelineShaderStageCreateInfo *stages);
     void *make_ctx;
     bool have_only;                 /* the two shader parts as the tables hold them, built:
@@ -56,7 +57,5 @@ bool hle_gpl_on(void);
  * one at a time): a new pixel part built by a thread of its own meanwhile. */
 HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPipeline *out,
                           double *built_ms);
-/* Parts kept, for the log */
-void hle_gpl_counts(unsigned *vi, unsigned *pre, unsigned *fs, unsigned *out);
 
 #endif

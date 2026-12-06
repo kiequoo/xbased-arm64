@@ -1,5 +1,745 @@
 # xbased changelog
 
+## 1.2.33 (2026-12)
+
+### Fixes
+- Forza Motorsport could stop on its "dirty or damaged disc" screen after
+  a few races (#595). Back in the menus the game unpacks a large texture
+  into memory its cars' reflections had used during the race, and a few
+  hundred bytes of those reflections were put back over the texture after
+  the game had already written them, so its checksum failed. The game's
+  own writes there now stay.
+- Thin dark lines crossed the lit floor in Splinter Cell: Pandora Tomorrow
+  and moved with the camera (#596). The game draws the floor and then
+  lights it again in a second pass that has to land on exactly the same
+  depth, and the first pass worked its positions out slightly
+  differently. Both are now worked out the way the console does it.
+- Crash Twinsanity's sky flickered, with blocks of earlier frames showing
+  through as the camera moved (#597). The sky dome is drawn at the
+  farthest depth, and where it reached behind the camera whole triangles
+  of it were cut away. It now keeps that depth everywhere, as on a
+  console.
+
+### Xbox Series X|S
+- Moving between some menus in Splinter Cell: Pandora Tomorrow showed the
+  xbased logo for a moment, because the game restarts itself there. The
+  console's splash screen is now plain black, as between the dashboard
+  and a game, and the last picture is no longer held over the restart.
+
+## 1.2.32 (2026-12)
+
+### New
+- 2D smoothing above 1x internal resolution (#582). A game's text, icons
+  and bars kept the console's square pixels at a higher resolution, while
+  the console's own picture scaled up bilinearly is smooth. With bilinear
+  or FSR scaling, the steps between those pixels are now spread the way a
+  bilinear scale-up spreads them. It runs on the finished picture, outside
+  the emulation, and only on the 2D parts, so the 3D picture stays as
+  sharp as before. Nearest and integer scaling keep the square pixels.
+- The games in your own order (#575). Pick Custom in the search's Order,
+  and Change order (the triggers) on the Games screen lets you pick a
+  game up, move it with the d-pad, the stick or the mouse, and put it
+  down where you want it.
+- Text fields typed into in place, such as a game's name, have a cursor
+  you move with the arrows, Home and End, so you can change part of a
+  name without deleting it all (#575).
+- Saved games on each game's page (#563). It lists that game's saves,
+  shows where its saves and save states are, opens those folders, and
+  imports and exports saves.
+- Ignore controllers in background, in Settings › Controls on Windows
+  and Linux, off by default (#592). With it on, a game whose window is behind another
+  program gets no buttons, shortcuts or rumble, and the menus don't move
+  either, so the controllers can be used elsewhere meanwhile.
+- A memory unit image you import or save stays linked to the unit (#583).
+  Before and after each game and when the dashboard starts, the unit's
+  changes are written to the image, and an image changed elsewhere, such
+  as in xemu, is brought in. When both changed, the newer one wins.
+  Settings › Controls shows the linked image and unlinks it. An image
+  brought in replaces the unit only once it has been read whole.
+
+### Xbox Series X|S
+- Games at 60 fps no longer hitch every couple of seconds. The emulated
+  display kept its own 59.94 Hz beside the console's output, so every 2 s
+  or so one frame was shown twice and the next one never. It now keeps to
+  the console's own refresh, at 60 or 120 Hz and with VRR allowed, and
+  each frame goes out midway through a refresh, with no added lag.
+- A game picked in the dashboard starts in the same app, with no restart,
+  so the console's splash screen and the app's logo no longer come up at
+  every launch.
+- The controller shortcuts use Back with another button, and the menu
+  opens with Back + Start. The console keeps Guide and Share for itself.
+- xbased.log is written on the Xbox too.
+- Pipelines are built whole ahead of time on the Xbox's graphics driver,
+  stencil and depth offset states included. Rayman 3 used to stop for a
+  moment now and then even with its shader cache ready, and now plays
+  with no hitches.
+- Texture bindings are kept from one frame to the next instead of being
+  made again for every draw, about 40% less work on the render thread in
+  Project Gotham Racing (#586).
+
+### Fixes
+- Project Gotham Racing slowed down to the 40s in Quick Race, worst on
+  Tokyo on Hard (#586). DirectSound checks the sound chip's queue for
+  room thousands of times a frame with a compare that went through a slow
+  path every time. Those compares now run fast, and on a Series X the
+  same race goes from about 46 to a steady 60.
+- Rally Fusion: Race of Champions froze loading the first race (#584).
+  It copies its level packs to the cache drive with background writes and
+  reuses the buffer right away, and the copy read the buffer too late. A
+  write's bytes are now taken when the game asks for it, as on a console.
+- Crimson Skies stopped after a mission's review (#578). The game asks
+  for a little more memory there, and the emulator's own spare pages are
+  now given back before a request is refused.
+- On Linux, extra xbased windows could open during a session, sometimes
+  with another game on top of the one being played (#577, #590). The
+  session's window now stays while any run of it is still going.
+- Some 2D screens showed seams between tiles above 1x internal
+  resolution, as in Sonic Heroes (#565). The edges of flat 2D draws are
+  now placed on the console's own pixels, so the pieces meet at any
+  scale.
+- Devices that aren't controllers, such as a keyboard's media keys, a
+  touchpad or a pen tablet, no longer take a player slot (#581). In the
+  Tony Hawk games, which read every port, one of them spun the menus on
+  its own. Dance mats and arcade panels still count as controllers.
+- Memory unit images had the wrong cluster size written in them, so xemu
+  and fatxfs saw their folders empty, and an xemu image came in with none
+  of its saves (#583). They're now written as a console and xemu write
+  them, and images from earlier versions still come in. A blank image is
+  erased and formatted, as a console does.
+- A game's Widescreen setting couldn't go back to Use global setting
+  (#593). It's now its own setting per game, with Use global setting, On
+  and Off, and the game no longer keeps a copy of the global video modes.
+- Forza Motorsport hitched more and more the longer a session went on
+  (#588). Once its texture table fills, it drops hundreds of textures at
+  a time, and they're now freed a few at a time over the frames instead
+  of all at once.
+- Grey discs under the characters in Sonic Riders' cutscenes (#591). The
+  shadow volume passes there now only mark the shadow, as in the races.
+- Mute in background didn't mute on Windows when a game ran in its
+  session window. Whether the game is in front is now asked of the
+  system.
+
+## 1.2.31 (2026-12)
+
+### Xbox Series X|S
+- Vertical sync is always off on the Xbox, and its setting is gone. The
+  console shows whole frames on its own, so the picture doesn't tear, and
+  sync only added input lag there.
+- The keyboard and mouse settings are hidden on the Xbox. There's no
+  keyboard in the players' device list, the controller map shows no key
+  names, the mouse stick rows and keyboard shortcuts are gone, and
+  remapping takes controller buttons only.
+- Controller names show in plain letters. The console hands them over in a
+  Windows test language that swaps letters for Greek and Cyrillic
+  look-alikes.
+
+### Fixes
+- The icons in Jet Set Radio Future's Graffiti menu were missing (#572).
+  The game draws each icon and then its tile a tiny step behind it, and
+  the depth worked out on the computer's GPU put the tile level with the
+  icon or in front of it. Vertex programs now round their dot products
+  once, as the console's GPU does, and every vertex lands at exactly the
+  depth its program wrote.
+- Sonic Heroes' text had a thin bar beside some letters, and its message
+  boxes had ticks where their border pieces meet (#566). Pixels right on
+  the edge of a texel read the one before it. Textures with point
+  filtering now read the right texel.
+- The sun and the street lights in Juiced didn't glare (#547). The game
+  draws small points to check how much of each light can be seen, and
+  they were drawn too small and counted fewer pixels than the console
+  counts, so every light came out hidden. Points now take the size the
+  game sets, and the counts match the console's.
+- Midtown Madness 3 showed a grid pattern over the screen above 1x
+  internal resolution, and the headlights lit a patch off to the side of
+  the car (#561). The headlights now light the road around and in front of
+  the car, as on a real Xbox.
+- On Linux with AMD's RADV driver, vertex data at addresses the GPU can't
+  normally read is fetched by the driver itself when it supports that,
+  without the aligned copy made for AMD's Windows driver.
+- xbased keeps up to 16 of the depth buffers a game reads as textures, up
+  from 8, and copies a depth buffer under vertex data that shares its
+  memory only while it's still the last thing written there.
+
+## 1.2.30 (2026-12)
+
+### New
+- A memory unit for player 1's controller (#533). Settings › Controls ›
+  Memory unit puts an 8 MB unit in the controller, for every game or for
+  one, from the next start. Games and the Xbox dashboard see it as a real
+  one, and its files sit in the mu folder beside hdd. Outside a game the
+  same tab can import a memory unit image, such as xemu's xmu.img, and save
+  the unit as one that xemu can use. When xemu's settings are found, the
+  saves are signed again for the side they go to.
+- Each button and d-pad direction can be Toggle or Hold (#543). On the
+  controller's screen in Settings › Controls, pick a button and change its
+  mode with the triggers. Toggle keeps the button down for the game until
+  the next press, and Hold sends a press as you push it and another as you
+  let go, so something a game toggles lasts only while you hold it.
+- Vibration has a strength, from 25% to 300%, for every game or for one
+  (#543). Above 100% a game's weak rumble comes through harder, up to what
+  the controller can give.
+- More settings take effect while a game runs (#567). Anisotropic filtering,
+  the uncapped games' limit, Vertical sync, full screen and its refresh rate
+  and Disc speed change right away from the in-game menu. Internal
+  resolution and New shaders can't change under a running game, so when the
+  menu closes after one of them changed, xbased saves a state, starts again
+  with the new setting and loads it, back at the same moment.
+- Vertical sync has a third value on Windows and Linux, Adaptive (#554). It
+  stays in sync while the game keeps up with the display, and a frame that
+  misses its refresh is shown at once, torn, rather than one refresh later.
+  It stays fully in sync while the CRT beam simulator runs. G-Sync and
+  FreeSync are used on their own, as before.
+
+### Fixes
+- Xbox Music Mixer said "Unable to load track" for every song (#560). The
+  game decodes its music in a closed-off part of its own, and before it
+  serves that part any data it checks the console's page tables to see
+  whether the buffer it was given can be reached from there. Those tables
+  read as empty, so every check failed. They now show the memory the game
+  has mapped, and the songs play, with pause, skipping and the next track
+  starting on its own.
+- With New shaders on Hybrid, the exact shaders built in the background
+  while the stand-ins drew weren't kept, so every start went through the
+  stand-ins again for the same ones (#537). They now go into the game's
+  shader record as Asynchronous ones do and are built before the game's
+  first frame the next time.
+- 5.1 sound on a stereo device is folded to stereo the way the console's
+  analog output does it (#550). It used to be folded on the computer's
+  side, which kept the sum from clipping by lowering everything, and
+  Shenmue II's intro played 7 to 10 dB quieter than with stereo.
+- The "Loading games" badge sat over the day under the clock while the
+  library was read. It now sits beside the clock.
+
+## 1.2.29 (2026-12)
+
+### Xbox Series X|S
+- xbased now runs on the Xbox Series X and Series S in Developer Mode, as
+  `xbased-1.2.29-xbox-x64.appx`. It's the same emulator as on Windows and
+  Linux, built from the same code with the same dashboard and settings, and
+  the Windows and Linux versions don't change. You install it from a PC
+  through the console's Device Portal and set it to run as a game. Your
+  games go on a USB drive, and settings, saves and savestates stay in the
+  app's own storage on the console. docs/XBOX.md has the steps.
+- The Vulkan renderer runs on the console through Mesa's Dozen, which draws
+  with Direct3D 12.
+- Settings leave out what a console can't use. There's no full screen
+  setting or desktop shortcut, the frame rate limits are the TV's 60 and
+  120 fps, and the built-in CRT filters are there without the shader
+  presets. Text fields, like an address in Online or a game's name, come
+  with an on-screen keyboard for the controller. New versions are installed
+  from the PC, and the dashboard tells you when one comes out for the Xbox.
+
+### New
+- Settings › Video › Upscaling has Integer scaling (#541). The picture is
+  shown at whole multiples of its pixels, the largest that fits the window,
+  every pixel the same size on the screen and black around it. Its width is
+  the multiple nearest to the picture's shape, so a widescreen picture comes
+  out close to 16:9 rather than exactly. The rendered frame is used pixel
+  for pixel while it fits once, and past that the console's pixels are, the
+  frame averaged down into them. Overscan and the crop cut it as they do the
+  other modes.
+- The Xbox Magic Patches collection comes with xbased (#534): 658 patches
+  for 416 games, widescreen, 720p, 480i, 60 fps and more, gathered and
+  converted by Jay from their authors' work. Each one sits in its game's
+  Mods & patches under its file name (its kind, region and author), off
+  until turned on, and is offered only on the executables it fits. Most of
+  them were never tested on every release, so one that misbehaves is best
+  turned off again.
+
+### Fixes
+- Advent Rising's cutscene pause menu showed the option names over the
+  movie, without its green bar or the button icons beside them (#536). The
+  game writes each name into the frame with the CPU in between the passes
+  that draw the bar and the icons, and the names went in from memory that
+  held none of what the GPU had drawn, over the bar and the icons. A frame
+  the CPU writes that way now gets its picture in memory at the end of each
+  pass, as the console's GPU draws straight into memory, and the menu shows
+  the bar, the icons and the names. The subtitles in its cutscenes no longer
+  sit on a dark strip of an older frame either.
+- Top Spin fell to its error screen ("the disc cannot be read") or froze a
+  few games into a set (#486). It draws into a target as wide as the screen
+  but 240 rows tall, with its heap right after it in memory, and each time
+  that target went back to memory a whole screen of 480 rows went with it,
+  over the heap, until something there broke. Only the rows the GPU draws
+  go back now, counted again when the game frees that memory and draws
+  there anew, and the matches play on.
+- Shenmue II's sky showed bare panels, vertical streaks and a mesh pattern,
+  from the opening credits on (#438, #57). The game draws its sky in three
+  layers all at one depth, the far plane's, the first writing it and the
+  next two drawn where theirs is no farther. That depth went through the
+  clip space and came back a last bit apart from triangle to triangle, and
+  the later layers lost whole triangles to the first. A draw whose every
+  vertex has one depth now gets exactly that depth, and the sky is whole.
+- Midnight Club 3 DUB Edition Remix dropped to the dashboard's disc error as
+  a tournament started, right after asking for a loading screen the copy
+  didn't have (#538). Those names are 43 characters long, one more than the
+  Xbox hard disk allows, and a copy made through a tool that keeps to that
+  limit has them cut. A name past 42 characters is now also found as such a
+  tool cuts it, its first 42 or its stem shortened to keep the extension.
+
+## 1.2.28 (2026-12)
+
+### Fixes
+- Prince of Persia: The Sands of Time, coming out of the corridor into the
+  courtyard: the shade under the ledges on the building to the right, and on
+  some of the far window frames, came and went in stripes (#483). The game's
+  shadow pass draws those surfaces a second time and keeps only the pixels
+  that land on the same depth as the first, and there the two passes came
+  out further apart than the room 1.2.22 gave them. That room is now four
+  times as large, and the shade stays put every frame.
+- Fable: The Lost Chapters drew its fog in flat horizontal bands, in
+  Snowspire and the Northern Wastes (#512). The fog is a volume texture the
+  game describes as DXT1 while its bytes are DXT3 blocks at half the depth,
+  so read as DXT1 every other layer came out empty. Such a volume is now
+  read as the DXT3 it holds, and the fog is smooth.
+- Delta Force: Black Hawk Down ran its intro movies and menus at 9 fps
+  (#520). The game never flips there. It copies each finished frame into
+  the one on screen, or draws straight into it on the mission briefings,
+  and those frames only reached the screen when nothing else had for a
+  tenth of a second. A copy over the whole frame on screen is now shown at
+  the vblank it lands in, and a title that has stopped flipping gets its
+  screen looked at every vblank, so all of it runs at 60. Conker's loading
+  screen moves its bar that way too.
+- Delta Force: Black Hawk Down's menus had a grid of white dashes over the
+  lit paper above 2x (#520). The light on each sheet is embossed from the
+  frame itself, two readings of it a texel apart, and at the scale those
+  readings fell on the edges of each console pixel's block. They now read
+  the frame at the console's resolution, and the paper is as even as at 1x.
+- A savestate loaded into a game that doesn't flip showed nothing new after
+  it, the picture left frozen until the game flipped again (Delta Force:
+  Black Hawk Down's menus and briefings). The frame the display points at
+  is now taken as the one on screen.
+
+## 1.2.27 (2026-12)
+
+### New
+- Memory › Import › DLC and updates copies downloadable content and title
+  updates into the console's hard disk from a folder: E:\TDATA from an
+  Xbox or xemu, a game's folder from it (named by its title ID), or one
+  download's folder (the one with ContentMeta.xbx). They're signed for this
+  console on the way in, so the games accept them (#516).
+- The folder for Memory › Import › Saves from a folder is picked with the
+  dashboard's own browser, as when adding games, so a controller is enough
+  (#516).
+- L3 or R3 on the Games screen shows the games you hid, or leaves them out
+  again, without going through Search (#516).
+- Settings › System › Open the Xbox dashboard starts the console's own
+  dashboard from the hard disk, with its clock, language, video and audio
+  settings. It's greyed out until the dashboard's files are on the C drive
+  (#516).
+
+### Changes
+- Halo 2 now uses the fast disc speed unless its own settings say
+  otherwise (#517). At every boot the game formats a cache drive and copies
+  about 500 MB of maps into it from the disc, as it does on the console.
+  At the console's disc speed a mission started soon after boot waited for
+  that copy, and a boot that also rebuilt its other cache took minutes.
+
+### Fixes
+- TOCA Race Driver 3 showed a black hole in the bodywork where each car's
+  number goes (#349, #355). The game draws each number into a small picture
+  and builds it into the car's paint job as soon as the drawing is done. It
+  read that picture before the emulator had put it in memory, so the
+  panels came out empty. It now gets the finished picture. TOCA Race
+  Driver 2 and Pro Race Driver build their numbers the same way, and their
+  logs showed the same thing happening (#524, #525).
+- Splinter Cell Double Agent showed garbage or the old difficulty menu on
+  the SAVING GAME screen at the start of a mission (#518). The game copies
+  its last frame into a picture to show while it saves, and the copy read
+  memory the frame had never reached. Reads of a frame that's no longer on
+  screen now get the frame first.
+- A controller plugged in while a game was running didn't move through the
+  dashboard after the game (#514). The dashboard now picks up every
+  controller that's connected when you come back to it.
+
+## 1.2.26 (2026-12)
+
+### Fixes
+- Tony Hawk's American Wasteland froze on the first loading screen (#504).
+  The game draws each graffiti tag into a small image in its own memory,
+  frees it and draws the next tag over the same memory. The first tag's
+  picture was copied back over the new block afterwards and broke the
+  game's bookkeeping, so it crashed. The copy now keeps what the game wrote
+  there after the tag was drawn.
+- SSX on Tour stayed on its black loading screen at startup (#505). The
+  game takes nearly all of the memory for itself and leaves a little for
+  the rest, as it does on the console. The emulator spent a few pages of
+  that little on every thread for its own needs, so the game's last
+  loading thread found no room to start and the game waited for it
+  forever. Those pages now give way when memory runs out.
+- Tomb Raider: Legend froze or crashed at random during the bike chase in
+  Peru (#510). The game loads its enemies' and vehicles' code into the same
+  spots again at every checkpoint and retry. After 64 of those loads the
+  emulator stopped looking for new code there and kept running the old
+  code, and the game crashed a few seconds later. It now keeps looking for
+  as long as the game rewrites those spots only now and then.
+
+## 1.2.25 (2026-11)
+
+### New
+- Settings › Interface › Quit from a game picks what the game menu's last
+  option does (#502). It goes back to the dashboard, as before, or closes
+  xbased altogether, which suits launchers like LaunchBox that start your
+  games and want their screen back. A dashboard waiting for that game
+  closes with it.
+
+### Fixes
+- Group S Challenge: the road shadows came out as blocky patches that slid
+  around while driving, the start grid had jagged edges, a dark stain
+  followed the car, and the car looked flat and dark with no reflections
+  (#462). The game draws its shadow maps in one format and reads the same
+  memory back in another. Those maps now stay at the console's resolution,
+  their clears reach the copy the road reads, and the car's own shadow
+  reads the tree map in the right channel.
+- Evil Dead: A Fistful of Boomstick: the car at the start of the first
+  level was see-through, and the item pickup box and the inventory showed
+  no picture of the item (#449). The game sends its bigger models in two
+  parts and the first part was dropped, and it reads each item's picture a
+  few rows past the end of the image it draws it into, which was refused.
+- Splinter Cell Pandora Tomorrow: the glow around Sam's goggles and other
+  small lights came out in separate stripes. One of the game's blur passes
+  reads every other pixel. It now reads between pixel pairs, so the glow
+  comes out soft, as on the Xbox Series X.
+
+## 1.2.24 (2026-11)
+
+### Fixes
+- Splinter Cell Pandora Tomorrow's night vision came out streaky above 1x,
+  with copies of the scene beside every edge (#500). Its blur reads the
+  picture at the console's resolution, and above 1x each of those reads
+  caught a single pixel of the upscaled picture instead of the average the
+  console gets. They now read a copy of the picture at the console's
+  resolution, so the glow looks as it does at 1x while the game keeps its
+  full resolution.
+- The console's clock ran on UTC, and the time zone and daylight saving
+  picked in the dashboard were gone at the next start (#499). The
+  dashboard's choice now stays, and if you never pick one the console
+  follows your computer's time zone, so save times come out right.
+
+## 1.2.23 (2026-11)
+
+### Fixes
+- Soulcalibur II stayed on a black screen with 720p on (#491). In 720p the
+  game waits for the screen's vertical blank, which starts after line 720,
+  and the emulator counted the video output's lines as in a 480-line mode,
+  never past 524. The count now follows the video mode, 750 lines at 720p
+  and 1125 at 1080i.
+- Max Payne 2: the logos, the legal screen and the movies at the start came
+  out as slanted lines in the 480p widescreen mode (#492). The game decodes
+  them on the CPU into its depth buffer's memory and draws them from there,
+  and the emulator read those rows 5760 bytes apart instead of the 6144 the
+  game uses.
+- Fable: The Lost Chapters had a thin black line across the title screen
+  above 1x (#484). The background is made of tiles whose edges meet a tiny
+  fraction of a pixel apart, which the console's GPU rounds to the same
+  place. 2D draws now round positions the same way, at no cost.
+
+## 1.2.22 (2026-11)
+
+### New
+- Quit to dashboard in a game started on its own, from a shortcut, a front
+  end or the command line, opens xbased's dashboard now instead of going
+  back to the desktop (#404).
+- The in-game menu has the game's own controls, the same page it has in the
+  library, so a game's buttons can be remapped without leaving it (#404).
+- Each stick has its own range, shape, dead zone and anti dead zone (#404).
+  LB and RB pick the stick on the stick screen, so a slower right stick for
+  aiming leaves the left one as it was. What you had set carries over to
+  both.
+
+### Fixes
+- Cars reflected an old picture instead of the road around them in Need for
+  Speed Underground, Burnout Revenge, Burnout 3 and Forza, and Project
+  Gotham Racing showed reflections only in its demo (#388, #166). Underground
+  and PGR make their reflection cube in the menus and draw its faces another
+  way in a race, and the emulator kept those faces apart from the cube. The
+  cube's faces were also drawn with a depth buffer left at the console's
+  resolution while the faces were at the internal one, so every frame only
+  a corner of each face was drawn again. Burnout Revenge's cars reflected
+  the car select garage on every road.
+- Prince of Persia: The Sands of Time: the shadows on distant buildings
+  flickered as you moved (#483). The game draws the level a second time for
+  its shadows and keeps only the pixels at the same depth as the first time,
+  and far away the two came out a few steps apart.
+- 2D text at a higher internal resolution reads every letter the same way
+  (Prince of Persia's menus had sharp and soft letters in one word), and
+  only flat 2D draws do that work now, which brings Midnight Club 3 back to
+  1.2.18's GPU time (#483, #482).
+- The dashboard could take 17 seconds to draw its first screen in a well
+  used folder. It looked through the hard disk, the states and the shader
+  cache at every start for files an update leaves behind, and now does that
+  only after an update.
+
+## 1.2.21 (2026-11)
+
+### Fixes
+- Hitman 2: Silent Assassin (USA, Rev 2) got stuck loading after its Play
+  menu (#481). Since 1.2.17 a game can get a large block of memory past the
+  console's 64 MiB when only the emulator's own kernel memory stands in the
+  way, and Hitman 2 keeps its pointers in 27 bits, as no console has more
+  than 128 MiB. That memory now also sits at the address those 27 bits give.
+- Midnight Club 3 stuttered since 1.2.19 on graphics cards that ran it well
+  before (#482). The 1.2.19 fix for the thin lines beside 2D text did its
+  work at every pixel of every draw. It now only runs where a draw needs it,
+  which brings the GPU's work close to 1.2.18's again (at 5x in a race, 167
+  ms a second against 146 on 1.2.18 and 212 on 1.2.19).
+
+## 1.2.20 (2026-11)
+
+### New
+- Custom soundtracks, for the games that let you pick your own music while
+  you play (#366). Settings › Audio › Custom soundtracks takes a folder of
+  your music: each folder in it is a soundtrack, with its songs inside (MP3,
+  WAV, FLAC, AAC or WMA). They're converted once to the console's format and
+  put on its hard disk the way the dashboard rips a CD, so Burnout 3, Forza
+  and the rest list them as on a console. Windows converts them with its own
+  codecs, Linux with ffmpeg (it has to be installed). X turns them off.
+
+### Fixes
+- 50 Cent: Bulletproof showed every save as damaged (#434, #59). It looks
+  its save data up with a name mask that the emulator's directory listing
+  didn't match.
+- Midway Arcade Treasures 3 stopped at its Loading screen (#476). Booted from
+  the disc it now gets the launch data the console's dashboard gives it, and
+  Hydro Thunder no longer crashes on its first frame.
+- Kung Fu Chaos: the fights were squeezed into the top half of the screen
+  (#331). The game draws them at half height and the console's video mode
+  shows that half on the whole screen.
+- Ultra Bust-A-Move stayed on Now loading for minutes (#225). Its first load
+  ended before its publisher logos did, earlier than on a console, and the
+  loading screen opened after the load was already done. The load now counts
+  as done once the logos are over, the console's order.
+- Crash Tag Team Racing was cropped and zoomed in with widescreen on (#448).
+  Its own 16:9 mode cuts off the top and the bottom of the picture, the
+  menus' button prompts too, so it now gets the console's widescreen
+  setting off and shows its whole 4:3 picture.
+
+## 1.2.19 (2026-11)
+
+### New
+- The CRT filter has RetroArch's shaders too, run through librashader:
+  CRT Guest Advanced, CRT Lottes and CRT Geom, and Blur Busters' CRT beam
+  simulator (#463). The beam simulator draws each frame over 2 to 4
+  refreshes the way a tube's beam scans it, for a CRT's motion clarity, so it
+  needs a display at 120, 180 or 240 Hz (or full screen at a multiple of
+  60 Hz) with G-Sync and FreeSync off; elsewhere it's greyed out and can't be
+  chosen. Your own `.slangp` presets put in the `shaders` folder show up at
+  the end of the list. These shaders scale the picture to the screen
+  themselves, so Upscaling, Downsampling and FXAA are greyed out while one is
+  on.
+- Video signal, a new option: NTSC composite, NTSC S-Video, PAL composite or
+  RF, the analog cable's look alone or under any CRT filter (#463).
+- A game's own settings have the same tabs as the global ones, Video, Audio
+  and System, turned with LB and RB, from the game's page and from the
+  in-game menu. Its cache rows and the reset are at the end of System.
+
+### Fixes
+- Area 51: the HUD and the pause menu were missing (#471, #207). The game
+  draws them over its scene in the frame buffer, then binds its scene target
+  again before presenting, and the emulator showed that target instead of
+  the frame buffer.
+- SeaBlade: the menus' text was hidden under their background video (#456).
+  The video plays on the console's video overlay, which only shows through
+  where the menu's picture has its key colour, and the emulator laid it over
+  the whole picture.
+- Letters and other 2D pictures had a thin second line beside them at
+  internal resolutions above 1x (Area 51's HUD and menus at 6x and others).
+  They now read their textures at the console's own pixels.
+
+## 1.2.18 (2026-11)
+
+### New
+- The controls screen shows the original controller, the Duke, with every
+  input named beside its button and a line to it (#455). The selected one
+  lights up on the controller, and so does whatever your controller or keys
+  press. A sets an input (a stick asks for its four ways in turn), X clears
+  it, Y sets them all one after another and View puts the defaults back.
+- Shortcuts can be cleared: Delete (X on a controller) leaves a keyboard or
+  controller shortcut with none, in the list and on the countdown screen,
+  which now says so (#468). The menu's key always stays.
+- A shortcut to show or hide the frame rate, for keyboard and controller,
+  unassigned until you set it (#468).
+- Memory: deleting a game asks whether only its saved games go or
+  everything: its settings, save states and cover too (#468).
+- Screenshots keep only the game's picture, without the black bars a 4:3
+  game has on a 16:9 screen (#468).
+
+### Fixes
+- Splashdown: the water was missing (#460). The game builds its water on
+  the GPU every frame and reads those images back as the water's points,
+  and the emulator never put them back into memory.
+- Hummer Badlands froze on the loading screen of every race (#467). The
+  game asks to make some of its memory read-only with ranges that end before
+  they start, and the emulator took them as one huge range, so the game's
+  next write crashed it. Those requests are now refused, as on the console.
+- Bloody Roar Extreme: the fighters' hair broke up into scattered pixels
+  (#461). The game keeps only the hair's pixels whose alpha is exactly 255,
+  and the emulator compared the alpha as a floating point number that came
+  out a hair under it. It now compares bytes, as the console does.
+
+## 1.2.17 (2026-11)
+
+### Fixes
+- Voodoo Vince: the crystal ball and the glass of bottles and windows came
+  out white (#408). The game draws the reflections for that glass once, as
+  the scene starts, into render targets it then joins into a cube, and the
+  emulator dropped what those targets already held when it made the cube.
+  The same fix brings back the reflections on the building glass and the
+  headlights in Juiced (#72).
+- Sega GT 2002: the cars came out washed out white after a few races (#91).
+  Every race and every car shown in the menus gets a reflection cube of its
+  own, and the old ones were never let go, so after a race or two there was
+  no room left for new ones. The old ones now go once room runs short.
+- RalliSport Challenge 2 could end on the dirty disc screen when quitting a
+  race back to the main menu (#118). The emulator's kernel kept every event,
+  semaphore, mutex and thread a game had closed, and those kept the large
+  block the menu asks for from fitting in memory. Closed objects are now
+  freed as on the console, and if a block still can't fit only because of
+  the kernel's own memory it is placed past the console's RAM.
+- Windows: a game could start in an empty window with only its sound
+  playing, more often when the emulator went fullscreen as the game started
+  (#234). The game's own hidden window was stretched over its pictures. It
+  now stays out of the way.
+
+## 1.2.16 (2026-11)
+
+### Fixes
+- Psi-Ops: The Mindgate Conspiracy (Europe) went to a black screen after the
+  opening cinematics of a new game, in every language (#444). The game frees
+  its text file as a new game starts and loads it again into a block of the
+  same size, and it keeps using a pointer into the old block, so it needs
+  that block back at the same address. Small blocks the emulator's kernel
+  made in between took that spot. They now fill a gap instead, the block
+  comes back where it was and the game goes on into the first level.
+- Chase: Hollywood Stunt Driver could crash as its first loading screen came
+  up when its cache drive had last been used by another game. After the
+  drive was formatted the emulator still reported the other game's files as
+  using the space, so the game found no room and no file of its own to
+  delete. A format and a deleted file now show in the free space at once.
+- Alter Echo: the movie at the start of a new game stayed on its first
+  frame while its sound played, since 1.2.0 (#197). The movie's picture sits
+  in the memory of an older frame, and the emulator kept the copy it made
+  the first time instead of the frames the game kept writing there.
+- Marvel vs. Capcom 2 stayed on a black screen at start with images rebuilt
+  by some ISO tools (#431). Those tools write an empty folder as an empty
+  file, and the game couldn't open its sound folder. An empty entry with no
+  extension is now taken for the empty folder it was.
+- The library showed old pictures for savestates made during the game you
+  had just played (#439). The pictures are read again when their files
+  change.
+- Cheats that were turned on and later left out of a game's list (made for
+  another release of the game, or turned on in an older version) kept being
+  applied with no way to turn them off (#134). They now stay in the list
+  while they are on, and go away once turned off.
+- Linux: games stopped taking the keyboard after the pointer moved over the
+  window, with window managers that give the focus to the window under the
+  pointer or on a click, while the emulator's shortcuts still worked (#445).
+  The keyboard now goes back to the game's window.
+
+## 1.2.15 (2026-11)
+
+### Performance
+- Games that read the picture they are drawing as a texture, as Riddick's
+  lighting does about 150 times a frame, no longer copy the whole picture
+  before each of those draws. The picture is read where it is drawn. The
+  copies weigh most on cards with little memory speed: in Escape from
+  Butcher Bay a GTX 1050 at 2x dropped to 35-50 fps, and a fast card at 6x
+  went from 50 to 60 fps in the same scene (#435).
+
+### Fixes
+- Chronicles of Riddick froze a few seconds into a new game, and in some
+  later chapters, on slower graphics cards since 1.2.14. The emulator let a
+  game run further ahead of the graphics card than an Xbox does, and Riddick
+  ended up with more visibility tests waiting than it has room for. Now a
+  game is at most a frame ahead of what the card has drawn, as on the
+  console. A card that keeps up never waits (#435).
+- Blade II: the characters' shadows were pale pink streaks on the street
+  again, since 1.2.0 (#287). When a vertex program writes no fog, the Xbox's
+  graphics chip uses the fog its earlier vertices left (it keeps the last 6),
+  and xbased gave those vertices no fog distance, so the city's haze coloured
+  the shadows. Now they take the fog the earlier vertices left, as on the
+  console.
+- Console language: a game now plays in the language the console is set to
+  whenever its disc has it, whatever its language folders are called. Dino
+  Crisis 3's European disc (folders en, fr, ge, it, sp) played in English on
+  a console set to Spanish or German. A disc that lacks the console's
+  language behaves as on a real console: most games fall back to English by
+  themselves (#433).
+
+## 1.2.14 (2026-11)
+
+### Performance
+- Scenes made of many small pieces run much faster. A game that draws lots
+  of small triangle strips one after another has them drawn as one, and each
+  draw uploads only the shader constants it uses. 007 Everything or
+  Nothing's first level, looking at the courtyard, went from 38 to about 135
+  fps uncapped on a fast PC, and at Original it now holds 30 where it
+  dropped to 13 (#429).
+- Interrupts reach the emulated CPU with a single memory write instead of a
+  call into Windows, which made every game's interrupts cheaper.
+- Uncapped games that show a frame every second vblank no longer wait on
+  Windows' timer between the two, which can't wait less than half a
+  millisecond.
+- Unlocked on a 120 Hz or faster display (VRR or not): a frame that comes
+  late is shown at once instead of waiting for the display's next refresh.
+
+### Fixes
+- Frame rate limit: Spyro A Hero's Tail ran at 64.5 fps at Up to 60. The
+  limit followed a vsync grid that slowly moved back, and the display's
+  refresh period could be measured as a fraction of the real one. Frames are
+  now counted against the display's refreshes (#430).
+
+## 1.2.13 (2026-11)
+
+A cleanup and optimization release: the same emulator, with less code.
+
+### Changes
+- The code is cleaned of everything that no longer served: the paths for
+  platforms xbased doesn't run on, the workarounds for graphics drivers no PC
+  has, old files, and functions nothing called any more. About 8,000 lines of
+  code less, the executable a little smaller, and nothing that changes how
+  games run.
+- Depth buffers are created only with the uses they have, which leaves the
+  driver more room to compress them.
+- The debug switches (props.ini) are read by one piece of code on Windows and
+  Linux alike.
+- The source repository is tidier: README, BUILDING and CHANGELOG at its root,
+  the build steps in one place, and every library built in listed with its
+  license.
+
+### Fixes
+- The Linux build compiles without warnings on Ubuntu 22.04 (a few
+  declarations its C library doesn't have).
+
+## 1.2.12 (2026-11)
+
+### New
+- Downsampling (Settings > Video > Downsampling: Off, 1x, 2x, 4x): the game
+  is drawn at the internal resolution, then the picture is averaged down to
+  the console's own resolution, or twice or four times it, before it's scaled
+  to your screen. Smooth edges with the original look. It needs an internal
+  resolution above the size chosen, and works with FXAA, FSR and the CRT look
+  (#427).
+
+### Fixes
+- Fable The Lost Chapters: the hero's hair could turn into streaks up close
+  after some area loads, until the next restart. The game builds the hero's
+  look into a cache on the hard disk at each load, and a piece of it drawn
+  where a swizzled texture of the same size had been landed in the wrong
+  pixel order (#380).
+- Savestates: a state made from a .chd loads from an .iso of the same dump
+  and the other way round, and a state that is refused says why in the log.
+- Frame rate limit: with the GPU maxed out (a high internal resolution on a
+  laptop) the frame rate could drift above the limit, 64 fps at Up to 60 in
+  Crash Bandicoot The Wrath of Cortex. The moments the presenter picks frames
+  up when its GPU finishes them moved the timing the limit follows (#411).
+- Max Payne (USA): the graphic novel and the loading screens stopped short of
+  the right edge, with a black band. Their width now comes from the video
+  mode, not from the wider buffer the game keeps them in (#423).
+- Rayman 3 and other games whose language folders use their own names
+  (ESPANOL, DEUTSCH, FRANCAIS, ITALIANO) started in English whatever the
+  console's language: the disc looked as if it had English only (#428).
+
 ## 1.2.11 (2026-11)
 
 ### Fixes
@@ -473,8 +1213,8 @@
   older GPUs that was the difference between full speed and half
   (Midnight Club 3 at 3x). Fast now costs the same as 1.0.104 or less.
 - Fast precision: stray lines over Vice City's buildings.
-- Log lines and environment variables say xbased (`XBASED_*`; the older
-  `HAKUX_*` names still work). For LAN play every machine needs 1.1.3.
+- Log lines and environment variables say xbased (`XBASED_*`). For LAN play
+  every machine needs 1.1.3.
 
 ## 1.1.2 (2026-11)
 
@@ -1706,7 +2446,7 @@ on a retail console (xemu pull request #3105):
 - Spikeout: Battle Street said its program was damaged and didn't start.
   Its executable has 398 sections and the loader took no more than 256; it
   now takes up to 512.
-- That error message said hakuX where it should say xbased.
+- That error message now names xbased.
 
 ## 1.0.33 (2026-11)
 
@@ -1918,8 +2658,8 @@ on a retail console (xemu pull request #3105):
 
 ### About
 - xbased is an original Xbox emulator for Windows and Linux, developed by
-  crazyriddler. Based on hakuX. The About screen, the executable's details
-  and the Linux menu entry say so.
+  crazyriddler. The About screen, the executable's details and the Linux
+  menu entry say so.
 
 ## 1.0.17 (2026-11)
 
@@ -1928,7 +2668,7 @@ on a retail console (xemu pull request #3105):
   stretched into spikes. Their vertices are 9 bytes, 16-bit values at odd
   offsets, and AMD's vertex fetch reads a value only at an offset its size
   divides (NVIDIA's reads them anywhere). Such vertices are now copied with
-  each value aligned, as they already were for Mali-G57.
+  each value aligned.
 - Windows: back from a game to the dashboard (the in-game menu's quit, or
   a game closing itself), the dashboard could still be left without the
   gamepad and keyboard until touched or clicked (an ROG Xbox Ally X). The
@@ -2132,8 +2872,8 @@ on a retail console (xemu pull request #3105):
 ## 1.0.5 (2026-11)
 
 ### Credits
-- xbased is crazyriddler's Windows and Linux edition of hakuX by rfandango,
-  and now says so everywhere: the About screen (in every language, with
+- xbased is crazyriddler's Xbox emulator for Windows and Linux, and now says
+  so everywhere: the About screen (in every language, with
   github.com/crazyriddler/xbased), the README, the program's version
   information on Windows and its desktop entry on Linux.
 
@@ -2198,11 +2938,11 @@ or closed at start.
 
 ## 1.0 (2026-11)
 
-The first release of xbased, crazyriddler's Windows and Linux edition of
-[hakuX](https://github.com/rfandango/hakuX) by rfandango.
+The first release of xbased, crazyriddler's Xbox emulator for Windows and
+Linux.
 
 ### Emulation
-- hakuX's core on x86-64: the guest's code translated to native x86-64, its
+- The core on x86-64: the guest's code translated to native x86-64, its
   return addresses predicted, interrupts delivered at block boundaries.
 - The Xbox kernel's thread priority boosts, so games that lean on them
   (NightFire and others) keep their frame rate.

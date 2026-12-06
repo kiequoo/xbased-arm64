@@ -1,6 +1,6 @@
 /*
  * xbased HLE GPU — timeline semaphore = GPU time; watcher thread publishes
- * completions and drives the GPU-progress interrupt (spec §4.7, §5.12).
+ * completions and drives the GPU-progress interrupt.
  */
 #include "hw/xbox/hle/base.h"
 
@@ -14,9 +14,7 @@
 #include "hw/xbox/hle/vk/guest_ram.h"
 #include "hw/xbox/hle/vk/quirks.h"
 
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
 #include "hw/xbox/hle/prop.h"
-#endif
 #include <time.h>
 
 #define T (g_hvk.t)
@@ -27,11 +25,6 @@ static struct {
     HleThread thread;
     HleEvent ev;
     void (*on_complete)(uint64_t);
-    int64_t busy_since;                 /* the first submit after the GPU ran out of our work */
-    uint32_t gap;                       /* a gap asked for (hle_tl_gap) */
-    int64_t gap_hold_ns;                /* how long a gap leaves the GPU idle */
-    uint32_t gaps;                      /* served since gaps_log */
-    int64_t gaps_log;
 } g_tl;
 
 /* Landings in guest memory, each made once the GPU reaches its value and
@@ -54,6 +47,8 @@ typedef struct LandEnt {
     uint32_t dpitch;                    /* COPY */
     HleLandDone done;
     uint32_t token;
+    bool keep_hot;                      /* ROWS, SWZ: its bytes on hot edge pages stay
+                                           (land_edges) */
 } LandEnt;
 static struct {
     HleMutex lock;
@@ -64,6 +59,37 @@ static struct {
 } g_land;
 
 static void land_one(const LandEnt *e);
+
+/* A target's bytes on the edge pages it shares with other data, [pa, pa +
+ * len) of each (0: none), where those pages are hot (mem/barrier.c): the
+ * guest's accesses to the other data there came so often that no guard
+ * closes them any more, and the target's bytes there are neither guarded
+ * nor tracked. A landing the guest's store into the target's memory asked
+ * for (keep_hot: the guest writes that memory) leaves them as they are, its
+ * stores there unseen; one a read asked for lands them (the guest wants the
+ * image: Forza Motorsport's menus read a 768 x 768 target drawn each frame
+ * whose last page is hot). Forza keeps its textures and render targets in
+ * one heap of its own: back in the menus it decompresses a 4 MiB texture
+ * over the faces of the cube its cars reflected in a race, each face's
+ * first 640 bytes on a page with the face before it. Its stores there one
+ * by one made those pages hot, and it wrote each face's first bytes (zeros
+ * over zeros, no count or hash of them moved) before it reached the face's
+ * own pages: the face's landing put the cube's texels over them, the
+ * texture's checksum failed, and the game stopped on its dirty disc screen
+ * after a few races (#595). */
+static void land_edges(const LandEnt *e, uint32_t epa[2], uint32_t elen[2])
+{
+    const uint32_t end = e->pa + e->len, p0 = e->pa & ~4095u, pl = (end - 1) & ~4095u;
+    elen[0] = elen[1] = 0;
+    if ((e->pa & 4095 || (p0 == pl && (end & 4095))) && hle_barrier_page_hot(p0)) {
+        epa[0] = e->pa;
+        elen[0] = MIN(end, p0 + 4096) - e->pa;
+    }
+    if (pl != p0 && (end & 4095) && hle_barrier_page_hot(pl)) {
+        epa[1] = pl;
+        elen[1] = end - pl;
+    }
+}
 
 /* One whose value land() went through already lands at once (its own
  * landings, older, are in) */
@@ -99,17 +125,18 @@ uint64_t hle_tl_land_oldest(void)
     return v;
 }
 
-bool hle_tl_land(uint64_t value, uint32_t arena_off, uint32_t pa, uint32_t len)
+bool hle_tl_land(uint64_t value, uint32_t arena_off, uint32_t pa, uint32_t len, bool keep_hot)
 {
-    const LandEnt e = { .value = value, .kind = LAND_ROWS, .off = arena_off, .pa = pa, .len = len };
+    const LandEnt e = { .value = value, .kind = LAND_ROWS, .off = arena_off, .pa = pa, .len = len,
+                        .keep_hot = keep_hot };
     return land_add(&e);
 }
 
 bool hle_tl_land_swz(uint64_t value, uint32_t off, uint32_t pa, uint32_t w, uint32_t h, uint32_t bpp,
-                     HleLandDone done, uint32_t token)
+                     HleLandDone done, uint32_t token, bool keep_hot)
 {
     const LandEnt e = { .value = value, .kind = LAND_SWZ, .off = off, .pa = pa, .len = w * h * bpp,
-                        .w = w, .h = h, .bpp = bpp, .done = done, .token = token };
+                        .w = w, .h = h, .bpp = bpp, .done = done, .token = token, .keep_hot = keep_hot };
     return land_add(&e);
 }
 
@@ -201,6 +228,23 @@ static void land_one(const LandEnt *e)
     } else if (e->kind == LAND_ROWS || e->kind == LAND_SWZ) {
         uint8_t *dst = e->copied ? hle_pa_ptr(e->pa, e->len) : NULL;
         const uint8_t *src = dst ? land_src(e->off, e->len) : NULL;
+        /* its bytes on hot edge pages stay the guest's (land_edges) */
+        uint8_t keep[2][4096];
+        uint32_t epa[2] = { 0, 0 }, elen[2] = { 0, 0 };
+        if (dst && e->keep_hot) {
+            land_edges(e, epa, elen);
+        }
+        for (unsigned k = 0; k < 2; k++) {
+            if (elen[k]) {
+                memcpy(keep[k], dst + (epa[k] - e->pa), elen[k]);
+                static unsigned s_logged;
+                if (s_logged < 8) {
+                    s_logged++;
+                    hle_log("xbased-hle-back", "landing %08x+%x: its %u bytes at %08x on a hot page stay "
+                            "the guest's (first 8 logged)", e->pa, e->len, elen[k], epa[k]);
+                }
+            }
+        }
         if (dst && e->kind == LAND_ROWS) {
             for (uint32_t y = 0; y < e->rows; y++) {
                 memcpy(dst + (size_t)y * e->pitch, src + (size_t)y * e->pitch, e->row);
@@ -209,6 +253,11 @@ static void land_one(const LandEnt *e)
             const HleXgRect r = { 0, 0, e->w, e->h };
             hle_xg_swizzle_rect(src, e->w * e->bpp, &r, dst, e->w, e->h, 0, 0, e->bpp);
             hle_mem_mark_landed(e->pa, e->len);
+        }
+        for (unsigned k = 0; k < 2; k++) {
+            if (elen[k]) {
+                memcpy(dst + (epa[k] - e->pa), keep[k], elen[k]);
+            }
         }
         landed = dst != NULL;
     } else if (e->kind == LAND_COPY) {
@@ -313,35 +362,12 @@ static void *watch_thread(void *opaque)
     return NULL;
 }
 
-/* Waiting for a timeline value: the driver's host wait, or with no_sem_wait
- * a poll of the counter (the wait's path returned VK_ERROR_DEVICE_LOST on
- * Arm's r34p0 Bifrost driver while the counter query kept working; quirks.c).
- * The poll's half-millisecond steps cost the waiter at most that in latency;
- * the GPU work it waits for is milliseconds. */
+/* Waiting for a timeline value: the driver's host wait. */
 VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns)
 {
-    if (likely(!hle_quirk(HLE_QUIRK_NO_SEM_WAIT))) {
-        VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                                   .semaphoreCount = 1, .pSemaphores = &sem,
-                                   .pValues = &value };
-        return T.vkWaitSemaphores(g_hvk.dev, &wi, timeout_ns);
-    }
-    const int64_t end = hle_now_ns() + (int64_t)timeout_ns;
-    struct timespec nap = { 0, 500 * 1000 };
-    for (;;) {
-        uint64_t v = 0;
-        VkResult r = T.vkGetSemaphoreCounterValue(g_hvk.dev, sem, &v);
-        if (r != VK_SUCCESS) {
-            return r;
-        }
-        if (v >= value) {
-            return VK_SUCCESS;
-        }
-        if (hle_now_ns() >= end) {
-            return VK_TIMEOUT;
-        }
-        nanosleep(&nap, NULL);
-    }
+    VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                               .semaphoreCount = 1, .pSemaphores = &sem, .pValues = &value };
+    return T.vkWaitSemaphores(g_hvk.dev, &wi, timeout_ns);
 }
 
 int hle_tl_init(void (*on_complete)(uint64_t))
@@ -355,13 +381,6 @@ int hle_tl_init(void (*on_complete)(uint64_t))
         return -1;
     }
     g_tl.on_complete = on_complete;
-    g_tl.gap_hold_ns = 4000000;
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-    char v[PROP_VALUE_MAX] = "";
-    if (hle_prop_get("debug.xbased.gaphold", v) > 0 && atoi(v) >= 0) {
-        g_tl.gap_hold_ns = (int64_t)atoi(v) * 1000;  /* microseconds (the A/B) */
-    }
-#endif
     hle_mutex_init(&g_land.lock);
     hle_event_init(&g_tl.ev, false);
     hle_thread_create(&g_tl.thread, "hle.timeline", watch_thread, NULL,
@@ -376,56 +395,8 @@ VkSemaphore hle_tl_sem(void)
 
 void hle_tl_signaled(uint64_t value)
 {
-    if (hle_atomic_read(&g_tl.completed) >= hle_atomic_read(&g_tl.submitted)) {
-        hle_atomic_set(&g_tl.busy_since, hle_now_ns());     /* idle up to here: a new busy span */
-    }
     hle_atomic_set(&g_tl.submitted, value);
     hle_event_set(&g_tl.ev);
-}
-
-/* How long the GPU has been on our work without running out of it (0: it's
- * out now). A GPU queue below ours (the app's window: our kgsl contexts are
- * at priority 7, native/app/vkdriver.c) only runs when it does. */
-int64_t hle_tl_busy_ns(void)
-{
-    if (!g_tl.sem || hle_atomic_read(&g_tl.completed) >= hle_atomic_read(&g_tl.submitted)) {
-        return 0;
-    }
-    return hle_now_ns() - hle_atomic_read(&g_tl.busy_since);
-}
-
-/* A moment of idle GPU asked for: the app's window has a frame waiting on the
- * GPU queue below ours, and the compositor shows the game's frames behind it
- * (a process's frames in order), so the picture would hold until our work ran
- * out (NativeCoreActivity's OverlayPacer). Served before the next submit. */
-void hle_tl_gap(void)
-{
-    hle_atomic_set(&g_tl.gap, 1);
-}
-
-/* The render thread, before a submit: a gap asked for is everything
- * submitted finished, then the GPU left idle gap_hold_ns
- * (debug.xbased.gaphold, microseconds; 4000 by default: with 1000 a window
- * frame still waited, the picture held 0.7 s, PGR2 at 3x on an Adreno 650). */
-void hle_tl_gap_serve(void)
-{
-    if (likely(!hle_atomic_read(&g_tl.gap))) {
-        return;
-    }
-    hle_atomic_set(&g_tl.gap, 0);
-    hle_tl_wait(hle_atomic_read(&g_tl.submitted));
-    if (g_tl.gap_hold_ns > 0) {
-        struct timespec ts = { g_tl.gap_hold_ns / 1000000000, g_tl.gap_hold_ns % 1000000000 };
-        nanosleep(&ts, NULL);
-    }
-    g_tl.gaps++;
-    const int64_t now = hle_now_ns();
-    if (now - g_tl.gaps_log >= 10000000000ll) {
-        hle_log("xbased-hle-back", "gpu gaps for the app's window: %u since the last (%lld us each)",
-                g_tl.gaps, (long long)(g_tl.gap_hold_ns / 1000));
-        g_tl.gaps = 0;
-        g_tl.gaps_log = now;
-    }
 }
 
 uint64_t hle_tl_completed(void)

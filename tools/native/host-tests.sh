@@ -14,7 +14,6 @@
 #   processor itself, from the app's build folder (default ../build/win;
 #   Windows only for now)
 #
-# tests/native/apu_out and fexrun are not run: they are Android's.
 # Prints a line per test program and ends with the number that failed.
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
@@ -90,27 +89,27 @@ else
 fi
 # the USB stack: a host driver's enumeration of the hubs and a gamepad, a report and rumble
 if [ "$PLAT" = win ]; then
-  build usb_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00     -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/usb/usb_test.c native/dev/usb.c     native/dev/usb_hub.c native/dev/xid.c native/dev/communicator.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi     -lwinmm -lbcrypt -lsynchronization -lpthread
+  build usb_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00     -I. -Inative/compat/win/include -include nc_win_posix.h "-I$DEPS/SDL3/include" tests/native/usb/usb_test.c tests/native/usb/sdl_stub.c native/dev/usb.c     native/dev/usb_hub.c native/dev/xid.c native/dev/communicator.c native/dev/xmu.c native/state/state.c native/core/props.c native/compat/win/win.c -lz -lws2_32 -liphlpapi     -lwinmm -lbcrypt -lsynchronization -lpthread
 else
-  build usb_test -g -fsanitize=address -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/usb/usb_test.c     native/dev/usb.c native/dev/usb_hub.c native/dev/xid.c native/dev/communicator.c native/state/state.c -lz -lpthread
+  build usb_test -g -fsanitize=address -D_GNU_SOURCE -I. -Inative/compat/linux/include "-I$DEPS/SDL3/include" tests/native/usb/usb_test.c tests/native/usb/sdl_stub.c     native/dev/usb.c native/dev/usb_hub.c native/dev/xid.c native/dev/communicator.c native/dev/xmu.c native/state/state.c native/core/props.c -lz -lpthread
 fi
 # the kernel's dispatch of processor exceptions to a title's handlers
 if [ "$PLAT" = win ]; then
-  build seh_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/seh_test.c native/kernel/seh.c -lpthread
+  build seh_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/seh_test.c native/kernel/seh.c -lpthread
 else
-  build seh_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/kernel/seh_test.c native/kernel/seh.c -lpthread
+  build seh_test -g -fsanitize=address -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/kernel/seh_test.c native/kernel/seh.c -lpthread
 fi
 # the kernel's files and devices with no title (paths, partitions, handles, a state's open files),
 # the savestate's cache-drive section read as a file from anywhere, and the mods' manifest and
 # their section of a state over a disc and a memory of the test's own
 if [ "$PLAT" = win ]; then
-  build io_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/io_test.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
-  build cache_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/state/cache_test.c native/state/cache.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
-  build mods_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/glib -Inative/compat/win/include -include nc_win_posix.h tests/native/core/mods_test.c native/core/mods.c native/core/cheats.c hw/xbox/hle/core/xbe.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+  build io_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/win/include -include nc_win_posix.h tests/native/kernel/io_test.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/state/state.c native/core/props.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+  build cache_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. "-I$DEPS/xxhash" -Inative/compat/win/include -include nc_win_posix.h tests/native/state/cache_test.c native/state/cache.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
+  build mods_test -g -fsanitize=address -D_GNU_SOURCE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -I. -Inative/compat/glib -Inative/compat/win/include -include nc_win_posix.h tests/native/core/mods_test.c native/core/mods.c native/core/cheats.c hw/xbox/hle/core/xbe.c native/state/state.c native/compat/win/win.c -lz -lws2_32 -liphlpapi -lwinmm -lbcrypt -lsynchronization -lpthread
 else
-  build io_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/kernel/io_test.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/state/state.c native/compat/linux/linux.c -lz -lpthread
-  build cache_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/state/cache_test.c native/state/cache.c native/state/state.c -lz -lpthread
-  build mods_test -g -fsanitize=address -DNC_DESKTOP=1 -D_GNU_SOURCE -I. -Inative/compat/glib -Inative/compat/linux/include tests/native/core/mods_test.c native/core/mods.c native/core/cheats.c hw/xbox/hle/core/xbe.c native/state/state.c native/compat/linux/linux.c -lz -lpthread
+  build io_test -g -fsanitize=address -D_GNU_SOURCE -I. -Inative/compat/linux/include tests/native/kernel/io_test.c native/kernel/io.c native/kernel/ob.c native/kernel/pool.c native/core/xdvdfs.c native/state/state.c native/core/props.c native/compat/linux/linux.c -lz -lpthread
+  build cache_test -g -fsanitize=address -D_GNU_SOURCE -I. "-I$DEPS/xxhash" -Inative/compat/linux/include tests/native/state/cache_test.c native/state/cache.c native/state/state.c -lz -lpthread
+  build mods_test -g -fsanitize=address -D_GNU_SOURCE -I. -Inative/compat/glib -Inative/compat/linux/include tests/native/core/mods_test.c native/core/mods.c native/core/cheats.c hw/xbox/hle/core/xbe.c native/state/state.c native/compat/linux/linux.c -lz -lpthread
 fi
 
 # the translator against the processor

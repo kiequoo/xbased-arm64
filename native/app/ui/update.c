@@ -26,7 +26,9 @@
 #define REPO "kiequoo/xbased-arm64"
 #define API "https://api.github.com/repos/" REPO "/releases/latest"
 #define UPD_OLD ".xbased-old"
-#ifdef _WIN32
+#if defined(XBASED_UWP)
+#define ASSET_SUFFIX "-xbox-x64.appx"     /* (installed from a PC, the Device Portal's) */
+#elif defined(_WIN32)
 #define ASSET_SUFFIX "-windows-x64.zip"
 #elif defined(__aarch64__)
 #define ASSET_SUFFIX "-aarch64.AppImage"
@@ -48,12 +50,21 @@ static bool run(const char *const *args)
     return cfg_run(args);
 }
 
+#ifdef XBASED_UWP
+/* (the Xbox: no curl, the system's HTTP; the same arguments, so the
+ * callers stay as they are) */
+static bool curl(const char *url, const char *to, const char *max_time)
+{
+    return cfg_fetch(url, to, atoi(max_time), "application/vnd.github+json");
+}
+#else
 static bool curl(const char *url, const char *to, const char *max_time)
 {
     const char *args[] = {"curl", "-sfL", "--max-time", max_time, "-A", "xbased",
                           "-H", "Accept: application/vnd.github+json", "-o", to, url, NULL};
     return run(args);
 }
+#endif
 
 /* "1.0.12" over "1.0.9": the numbers compared one by one */
 static bool newer(const char *a, const char *b)
@@ -124,6 +135,15 @@ static int check_thread(void *arg)
         nc_log("xbased-app", "update: no answer from GitHub");
     }
     SDL_free(body);
+#ifdef XBASED_UWP
+    /* the Xbox: only a release with a package for it (one for the PC alone
+     * has nothing to install on the console: this one is the latest there) */
+    if (U.version[0] && !U.asset[0]) {
+        snprintf(U.version, sizeof(U.version), "%s", U.current);
+        SDL_SetAtomicInt(&U.state, UPD_IDLE);
+        return 0;
+    }
+#endif
     SDL_SetAtomicInt(&U.state, U.version[0] && newer(U.version, U.current) ? UPD_AVAILABLE : UPD_IDLE);
     return 0;
 }
@@ -185,7 +205,11 @@ bool upd_can_install(void)
     if (!U.asset[0]) {
         return false;
     }
-#ifdef _WIN32
+#ifdef XBASED_UWP
+    /* the Xbox: a package installed from a PC, through the Device Portal
+     * (the release's page shown instead) */
+    return false;
+#elif defined(_WIN32)
     return install_dir() != NULL;
 #else
     return appimage() != NULL;
@@ -235,6 +259,17 @@ static void remove_old(const char *dir, int depth)
     SDL_free(names);
 }
 
+/* Something an update set aside in the folder itself. An update always
+ * sets the running executable aside there, so without one no update ran
+ * since the last cleanup. */
+static bool old_in(const char *dir)
+{
+    int n = 0;
+    char **names = SDL_GlobDirectory(dir, "*" UPD_OLD, 0, &n);
+    SDL_free(names);
+    return n > 0;
+}
+
 void upd_cleanup(void)
 {
 #ifdef _WIN32
@@ -245,7 +280,13 @@ void upd_cleanup(void)
         if (d[0] && (d[strlen(d) - 1] == '\\' || d[strlen(d) - 1] == '/')) {
             d[strlen(d) - 1] = 0;
         }
-        remove_old(d, 0);
+        /* The walk goes three folders deep, through the hard disk, the
+         * states and the shader cache, and took 17 s at every start on a
+         * well used folder before the dashboard drew anything. Only after
+         * an update now. */
+        if (old_in(d)) {
+            remove_old(d, 0);
+        }
         char t[1200];
         snprintf(t, sizeof(t), "%supdate.tmp", dir);
         remove_tree(t);

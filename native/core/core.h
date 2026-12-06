@@ -41,7 +41,7 @@ void nc_core_set_relaunch(bool on);
  * Dashboard, where Xbox Live accounts are made. */
 void nc_core_set_dashboard(bool on);
 
-/* Runs the guest until it stops; logs the frontier summary. */
+/* Runs the guest until it stops; logs its summary. */
 void nc_core_run(NcCore *c);
 
 /* The core works through faults: device registers (MMIO), the HLE GPU's
@@ -49,7 +49,6 @@ void nc_core_run(NcCore *c);
  * SIGSEGV/SIGBUS handler calls this first; true means handled (return from
  * the handler), false that the fault is someone else's. */
 bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext);
-#if defined(__x86_64__) || (defined(__aarch64__) && defined(__linux__) && !defined(__ANDROID__))
 /* x86-64 (fault_win.c; on Linux over SIGSEGV): a vectored exception handler that hands the
  * process's access violations to nc_core_fault for c. arm64 Linux (fault_linux_arm64.c):
  * a SIGSEGV/SIGBUS handler, as Android's front end installs. */
@@ -57,7 +56,6 @@ void nc_core_fault_install(NcCore *c);
 /* Called first by the crash handler (an unhandled exception): the HLE GPU's
  * note of a driver crash (hw/xbox/hle/vk/precision.h). NULL: none. */
 extern void (*nc_crash_hook)(void);
-#endif
 
 #ifdef __cplusplus
 }

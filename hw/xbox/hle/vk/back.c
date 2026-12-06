@@ -1,12 +1,10 @@
 /*
  * xbased HLE GPU — render thread: consumes the command ring, records clears
  * into lazily opened dynamic-rendering passes, submits at FENCE/SWAP/KICK/
- * READBACK with the front end's timeline value (spec §5.3, §5.10-5.12).
+ * READBACK with the front end's timeline value.
  */
 #include "hw/xbox/hle/base.h"
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-#include <sys/system_properties.h>
-#endif
+#include "native/core/props.h"
 
 #include "hw/xbox/hle/hle.h"
 #include "hw/xbox/hle/prop.h"
@@ -44,8 +42,10 @@ static struct {
     bool recording;
     uint32_t rt, ds;
     bool pass_open;
-    uint64_t zeq_wgen;          /* the depth buffer's wgen at the open pass's last
-                                   depth read barrier (hle_draw_zeq); 0 none yet */
+    /* the open pass renders the target in its feedback loop layout (pass_loop);
+     * something was drawn or cleared in it (pass_used); the next pass opened
+     * for a draw sampling its target (want_loop: hle_draw_loop_begin) */
+    bool pass_loop, pass_used, want_loop;
     bool pend_clear;
     uint32_t pend_flags, pend_s;
     VkClearColorValue pend_color;
@@ -251,7 +251,10 @@ static void cmd_vis_end(const HleCmdVis *c)
     p->index = c->index;
     HleVkSurf *vrt = hle_surf_get(g_back.rt);
     uint32_t vsc = vrt ? vrt->scale : g_hle_rscale;
-    p->div = MAX(c->div, 1u) * vsc * vsc;               /* guest pixels */
+    /* the console's samples: an antialiased target's 2 or 4 a pixel, as
+     * many as it has of its own (Juiced lets the sun glare only near the
+     * 1024 its 16 pixel point covers in 2 x 2, #547) */
+    p->div = vsc * vsc;
     p->report = c->report;
     p->expect = c->expect;
     p->nparts = g_vis.nparts;
@@ -373,7 +376,7 @@ static void gput_collect(unsigned slot)
 
 static void gput_begin(VkCommandBuffer cb, unsigned slot)
 {
-    if (!g_hle_prof_on || g_gput.failed || hle_quirk(HLE_QUIRK_NO_TIMESTAMPS)) {
+    if (!g_hle_prof_on || g_gput.failed) {
         return;
     }
     if (!g_gput.pool) {
@@ -400,9 +403,10 @@ static void gput_end(VkCommandBuffer cb, unsigned slot)
 }
 
 /* Why a pass ended (close_pass_why; the pass profile logs them). */
-enum { PE_OTHER, PE_SUBMIT, PE_SETRT, PE_TEX, PE_PREP, PE_LREAD, PE_SWAP, PE_COPY, PE_N };
+enum { PE_OTHER, PE_SUBMIT, PE_SETRT, PE_TEX, PE_PREP, PE_LREAD, PE_SWAP, PE_COPY, PE_LOOP, PE_N };
 static const char *const k_pe_names[PE_N] = { "other", "submit", "target", "upload",
-                                              "sampled target", "local read", "swap", "copy" };
+                                              "sampled target", "local read", "swap", "copy",
+                                              "feedback loop" };
 static uint64_t g_pe[PE_N];
 
 /* GPU time per render pass while the profile is on (debug): bottom-of-pipe
@@ -436,7 +440,7 @@ static struct {
 static void pt_slot_begin(VkCommandBuffer cb, unsigned slot)
 {
     g_pt.n[slot] = 0;
-    if (!g_hle_prof_on || g_pt.failed || hle_quirk(HLE_QUIRK_NO_TIMESTAMPS)) {
+    if (!g_hle_prof_on || g_pt.failed) {
         return;
     }
     if (!g_pt.pool) {
@@ -622,14 +626,15 @@ static VkClearColorValue color_of(uint32_t argb)
  * one (the draw merge count, hle_draw_ff_diag). */
 uint64_t hle_back_breaks;
 
-/* lrz_off: the pass's first draw runs without the driver's LRZ
- * (hle_draw_lrz_off; true when not known) */
-static bool open_pass(bool lrz_off)
+static bool open_pass(void)
 {
     hle_back_breaks++;
     HleVkSurf *rt = hle_surf_get(g_back.rt), *ds = hle_surf_get(g_back.ds);
     if (rt && !hle_surf_ensure(rt)) {
         rt = NULL;
+    }
+    if (ds && rt && rt->d.parent && !ds->d.parent && !ds->d.native && ds->scale < rt->scale) {
+        ds = hle_surf_rescaled(ds, rt->scale);  /* a cube face's, a texture level's: at its scale */
     }
     if (ds && !hle_surf_ensure(ds)) {
         ds = NULL;
@@ -644,11 +649,11 @@ static bool open_pass(bool lrz_off)
     VkRenderingAttachmentInfo da = ca, sa = ca;
     uint32_t w = rt ? rt->w : ds->w, h = rt ? rt->h : ds->h;
     if (rt) {
-        /* nothing written yet and no clear: zeros, not what an attachment
-         * compressor left (quirks.h) */
-        const bool cfresh = rt->layout == VK_IMAGE_LAYOUT_UNDEFINED && !(pf & HLE_CLEAR_TARGET) &&
-                            hle_quirk(HLE_QUIRK_FRESH_CLEAR);
-        hle_surf_transition(cb, rt, rt->local_read ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
+        /* nothing written yet and no clear: zeros, not the image's undefined
+         * contents (what an attachment compressor left) */
+        const bool cfresh = rt->layout == VK_IMAGE_LAYOUT_UNDEFINED && !(pf & HLE_CLEAR_TARGET);
+        hle_surf_transition(cb, rt, g_back.want_loop ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT :
+                                    rt->local_read ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
                                                    : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         hle_surf_written(rt);           /* HLE_OP_ZWRITE compares it with a depth buffer's */
         ca.imageView = rt->view;
@@ -658,7 +663,6 @@ static bool open_pass(bool lrz_off)
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ca.clearValue.color = cfresh ? (VkClearColorValue){ .float32 = { 0 } } : g_back.pend_color;
     }
-    VkImageAspectFlags in_pass_clear = 0;   /* HLE_QUIRK_DS_SAME_LOAD */
     bool stencil = ds && (ds->aspect & VK_IMAGE_ASPECT_STENCIL_BIT);
     if (ds) {
         w = MIN(w, ds->w);
@@ -681,24 +685,7 @@ static bool open_pass(bool lrz_off)
             }
             pf |= HLE_CLEAR_ZBUFFER | (stencil ? HLE_CLEAR_STENCIL : 0);
         }
-        hle_surf_transition(cb, ds, ds->local_read ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR
-                                                   : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        /* A pass clearing depth that opens on a draw without LRZ: an empty
-         * pass of one pixel clears it first, and its end stores the driver's
-         * cleared LRZ state, which the pass falls back to (quirks.h). */
-        if ((pf & HLE_CLEAR_ZBUFFER) && lrz_off && hle_quirk(HLE_QUIRK_LRZ_CLEAR)) {
-            VkRenderingAttachmentInfo za = {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = ds->view,
-                .imageLayout = ds->layout, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
-                .clearValue.depthStencil.depth = g_back.pend_z };
-            VkRenderingInfo zi = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                                   .renderArea = { { 0, 0 }, { 1, 1 } }, .layerCount = 1,
-                                   .pDepthAttachment = &za };
-            T.vkCmdBeginRendering(cb, &zi);
-            T.vkCmdEndRendering(cb);
-            hle_img_barrier(cb, ds->img, ds->aspect, ds->layout, ds->layout);
-        }
+        hle_surf_transition(cb, ds, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         if (title_pf & (HLE_CLEAR_ZBUFFER | HLE_CLEAR_STENCIL)) {
             hle_surf_written(ds);       /* else its draws say (draw.c), when they write it */
         }
@@ -712,12 +699,6 @@ static bool open_pass(bool lrz_off)
         sa = da;
         sa.loadOp = (pf & HLE_CLEAR_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR
                                              : VK_ATTACHMENT_LOAD_OP_LOAD;
-        if (stencil && da.loadOp != sa.loadOp && hle_quirk(HLE_QUIRK_DS_SAME_LOAD)) {
-            /* both loaded, the cleared aspect cleared once the pass begins */
-            in_pass_clear = da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                                     : VK_IMAGE_ASPECT_STENCIL_BIT;
-            da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        }
     }
     VkRenderingInfo ri = {
         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -726,14 +707,9 @@ static bool open_pass(bool lrz_off)
         .pDepthAttachment = ds ? &da : NULL, .pStencilAttachment = stencil ? &sa : NULL };
     pt_pass_begin(cb, w, h, rt ? (int)rt->fmt : -1, ds != NULL, pf);
     T.vkCmdBeginRendering(cb, &ri);
-    if (in_pass_clear) {
-        VkClearAttachment za = { .aspectMask = in_pass_clear,
-                                 .clearValue.depthStencil = { g_back.pend_z, g_back.pend_s } };
-        VkClearRect zr = { .rect = ri.renderArea, .baseArrayLayer = 0, .layerCount = 1 };
-        T.vkCmdClearAttachments(cb, 1, &za, 1, &zr);
-    }
     g_back.pass_open = true;
-    g_back.zeq_wgen = 0;
+    g_back.pass_loop = rt && g_back.want_loop && rt->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+    g_back.pass_used = false;
     g_back.pend_clear = false;
     return true;
 }
@@ -767,7 +743,7 @@ static void close_pass_why(unsigned why)
 {
     hle_back_breaks++;
     if (!g_back.pass_open && g_back.pend_clear) {
-        open_pass(false);                     /* clear-only pass: loadOp=CLEAR */
+        open_pass();                          /* clear-only pass: loadOp=CLEAR */
     }
     if (g_back.pass_open) {
         vis_pass_end(g_back.fr[g_back.cur].cb);
@@ -863,7 +839,6 @@ static void submit(uint64_t value)
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .commandBufferInfoCount = has_cb ? 1 : 0, .pCommandBufferInfos = &cbi,
         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig };
-    hle_tl_gap_serve();
     int64_t ts = hle_prof_begin();
     uint32_t pa = hle_hitch_enter(HLE_ACT_SUBMIT);
     hle_vk_queue_lock();
@@ -981,8 +956,18 @@ static struct {
 
 static bool rtd_surf_ok(HleVkSurf *s)
 {
-    return s && !s->d.parent && hle_surf_ensure(s) && (s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
-           s->layout != VK_IMAGE_LAYOUT_UNDEFINED && s->texel_bytes;
+    return s && !s->d.parent && hle_surf_ensure(s) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           s->texel_bytes;
+}
+
+/* A depth surface's file holds its depth aspect, as the image's words (D16
+ * two bytes, the others four: D24 in the low 24 bits, floats as floats) */
+static uint32_t rtd_bytes(const HleVkSurf *s)
+{
+    if (s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+        return s->texel_bytes;
+    }
+    return s->fmt == VK_FORMAT_D16_UNORM ? 2u : 4u;
 }
 
 /* a host-visible buffer of size bytes */
@@ -1012,7 +997,9 @@ static void rtd_copy(VkCommandBuffer cb, HleVkSurf *s, VkBuffer buf, VkDeviceSiz
 {
     hle_surf_transition(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy r = { .bufferOffset = off,
-                            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                            .imageSubresource = { (s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ?
+                                                  VK_IMAGE_ASPECT_COLOR_BIT :
+                                                  VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
                             .imageExtent = { s->w, s->h, 1 } };
     T.vkCmdCopyImageToBuffer(cb, s->img, s->general ? VK_IMAGE_LAYOUT_GENERAL : s->layout,
                              buf, 1, &r);
@@ -1026,14 +1013,14 @@ static void rtd_snap(uint32_t id)
         return;
     }
     typeof(g_rtd.sn[0]) *e = &g_rtd.sn[g_rtd.nsn];
-    if (!rtd_buf((VkDeviceSize)s->w * s->h * s->texel_bytes, &e->buf, &e->mem)) {
+    if (!rtd_buf((VkDeviceSize)s->w * s->h * rtd_bytes(s), &e->buf, &e->mem)) {
         return;
     }
     e->id = id;
     e->w = s->w;
     e->h = s->h;
     e->fmt = s->fmt;
-    e->bytes = s->texel_bytes;
+    e->bytes = rtd_bytes(s);
     rtd_copy(cb_get(), s, e->buf, 0);
     g_rtd.nsn++;
 }
@@ -1068,18 +1055,16 @@ static void rtd_extras(const char *v)
 
 static void rtd_poll(void)
 {
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     if (g_back.st.swaps < g_rtd.poll) {
         return;
     }
     g_rtd.poll = g_back.st.swaps + 11;  /* odd: either frame parity */
     static HleProp prop;
-    char v[PROP_VALUE_MAX];
+    char v[NC_PROP_VALUE_MAX];
     if (hle_prop_new(&prop, "debug.xbased.rtdump", v)) {
         g_rtd.next = true;
         rtd_extras(v);
     }
-#endif
 }
 
 /* debug: XBASED_HLE_RTDUMP_SWAPS=<first>[-<last>][+id,id...] dumps the frames
@@ -1121,12 +1106,12 @@ static bool rtd_record(const HleCmdSwap *c)
             hle_log("xbased-hle-back", "rtdump: %u skipped: %s", g_rtd.ids[i],
                     !s ? "no surface" : s->d.parent ? "a view" :
                     s->layout == VK_IMAGE_LAYOUT_UNDEFINED ? "never written" :
-                    "not a colour image");
+                    "no texel size");
             continue;
         }
         g_rtd.e[g_rtd.ne++] = (typeof(g_rtd.e[0])){ g_rtd.ids[i], s->w, s->h, s->fmt,
-                                                     s->texel_bytes, total };
-        total += (VkDeviceSize)s->w * s->h * s->texel_bytes;
+                                                     rtd_bytes(s), total };
+        total += (VkDeviceSize)s->w * s->h * rtd_bytes(s);
     }
     if (!g_rtd.ne || !rtd_buf(total, &g_rtd.buf, &g_rtd.mem)) {
         g_rtd.ne = 0;
@@ -1211,8 +1196,6 @@ typedef struct PixRec {
     uint32_t tbytes;                    /* stage 0's target texture: its texel after the draw */
     uint32_t vbytes;                    /* a small arena draw: its vertex bytes, as recorded */
     uint8_t v[PIX_VBYTES];
-    uint32_t gvbytes;                   /* a draw from guest memory: its first vertex's bytes */
-    uint8_t gv[64];
     uint32_t rs[9];                     /* hle_draw_rs_brief */
     HleCmdDraw c;
     float k[192][4];                    /* the draw's constants (program draws) */
@@ -1233,13 +1216,12 @@ static struct {
 
 static void pix_poll(void)
 {
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     if (g_back.st.swaps < g_pix.poll) {
         return;
     }
     g_pix.poll = g_back.st.swaps + 3;    /* odd: either frame parity */
     static HleProp prop;
-    char v[PROP_VALUE_MAX];
+    char v[NC_PROP_VALUE_MAX];
     if (hle_prop_new(&prop, "debug.xbased.pixhist", v)) {
         unsigned x = 0, y = 0, id = 0;
         bool host = v[0] == 'h';
@@ -1256,7 +1238,6 @@ static void pix_poll(void)
             g_pix.next = true;
         }
     }
-#endif
 }
 
 /* After a draw (c) or a clear (c NULL) of the pixel history's frame. */
@@ -1325,7 +1306,7 @@ static void pix_after(const HleCmdDraw *c)
     }
     /* a few vertices from the arena (a full-screen quad): the bytes now and,
      * copied by the GPU after the draw, the bytes it read; c0..c3 the same */
-    if (c && c->nbind && !(c->guest_vb & 1) && c->bind_stride[0] &&
+    if (c && c->nbind && c->bind_stride[0] &&
         c->count * c->bind_stride[0] <= PIX_VBYTES) {
         r->vbytes = c->count * c->bind_stride[0];
         memcpy(r->v, g_harena.map + c->bind_off[0], r->vbytes);
@@ -1333,16 +1314,6 @@ static void pix_after(const HleCmdDraw *c)
             { c->bind_off[0], PIX_STRIDE * g_pix.n + 16, r->vbytes },
             { c->consts_off, PIX_STRIDE * g_pix.n + 16 + PIX_VBYTES, 64 } };
         T.vkCmdCopyBuffer(cb, g_harena.buf, g_pix.buf, c->vsh ? 2 : 1, bc);
-    }
-    /* a draw reading guest memory: the bytes of the vertex its first index names */
-    if (c && c->nbind && (c->guest_vb & 1) && c->bind_stride[0]) {
-        uint32_t ix = c->ib_off != 0xFFFFFFFFu ? *(const uint16_t *)(g_harena.map + c->ib_off) : 0;
-        uint32_t len = MIN(c->bind_stride[0], (uint32_t)sizeof(r->gv));
-        const uint8_t *gp = hle_pa_ptr(c->bind_off[0] + ix * c->bind_stride[0], len);
-        if (gp) {
-            memcpy(r->gv, gp, len);
-            r->gvbytes = len;
-        }
     }
     if (c) {
         r->c = *c;
@@ -1399,9 +1370,7 @@ static void pix_write(uint64_t value)
                         r->c.count, r->c.prim, r->c.fvf, r->c.tex[0], r->c.tex[1], r->c.tex[2],
                         r->c.tex[3], r->c.nbind);
                 for (uint32_t b = 0; b < r->c.nbind && b < HLE_DRAW_MAX_BIND; b++) {
-                    /* g: guest PA read in place, else an arena copy */
-                    fprintf(f, " %c%08x/%u", (r->c.guest_vb >> b) & 1 ? 'g' : 'a',
-                            r->c.bind_off[b], r->c.bind_stride[b]);
+                    fprintf(f, " a%08x/%u", r->c.bind_off[b], r->c.bind_stride[b]);
                 }
                 fprintf(f, " attr0 %08x ib %08x atest %u/%x/%02x blend %u %x/%08x z %x/%x cw %x",
                         r->c.attr[0], r->c.ib_off, r->rs[0], r->rs[1], r->rs[2] & 0xFF, r->rs[3],
@@ -1410,12 +1379,6 @@ static void pix_write(uint64_t value)
                 for (unsigned a = 0; a < HLE_DRAW_ATTRS; a++) {
                     if (r->c.attr[a] & 0xF0) {
                         fprintf(f, " v%u=%x", a, r->c.attr[a]);
-                    }
-                }
-                if (r->gvbytes) {
-                    fprintf(f, " vertex");
-                    for (uint32_t o = 0; o + 4 <= r->gvbytes; o += 4) {
-                        fprintf(f, " %08x", hle_ldl_le(r->gv + o));
                     }
                 }
                 if (r->tbytes) {
@@ -1472,6 +1435,11 @@ static void cmd_set_rt(const HleCmdSetRt *c)
         close_pass_why(PE_SETRT);
         if (c->rt != g_back.rt) {
             rtd_snap(g_back.rt);
+        }
+        for (unsigned i = 0; c->ds != g_back.ds && g_rtd.active && i < g_rtd.nextra; i++) {
+            if (g_rtd.extra[i] == g_back.ds) {  /* a depth buffer asked for: as each pass leaves it */
+                rtd_snap(g_back.ds);
+            }
         }
         g_back.rt = c->rt;
         g_back.ds = c->ds;
@@ -1662,9 +1630,10 @@ static void cmd_clear(const HleCmdClear *c)
     if ((flags & HLE_CLEAR_TARGET) && (flags & HLE_CLEAR_TARGET) != HLE_CLEAR_TARGET) {
         /* a channel subset: drawn through the write mask, the rest as usual */
         uint32_t rest = flags & ~HLE_CLEAR_TARGET;
-        if (!g_back.pass_open && !open_pass(true)) {
+        if (!g_back.pass_open && !open_pass()) {
             return;
         }
+        g_back.pass_used = true;
         if (clear_masked(c, rt, ds, flags)) {
             if (!g_back.warned_partial) {
                 g_back.warned_partial = true;
@@ -1696,8 +1665,9 @@ static void cmd_clear(const HleCmdClear *c)
         g_back.st.last_color = c->color;
         g_back.st.last_rt = g_back.rt;
     }
+    g_back.pass_used = true;             /* (a clear in the pass writes the target) */
     if (c->nrects == 0 && !g_back.pass_open) {
-        /* §5.10: a Clear before the first draw becomes loadOp=CLEAR */
+        /* a Clear before the first draw becomes loadOp=CLEAR */
         g_back.pend_flags = (g_back.pend_clear ? g_back.pend_flags : 0) | flags;
         if (flags & HLE_CLEAR_TARGET) {
             g_back.pend_color = color_of(c->color);
@@ -1711,7 +1681,7 @@ static void cmd_clear(const HleCmdClear *c)
         g_back.pend_clear = true;
         return;
     }
-    if (!g_back.pass_open && !open_pass(true)) {
+    if (!g_back.pass_open && !open_pass()) {
         return;
     }
     VkClearAttachment at[2];
@@ -1781,6 +1751,7 @@ static void cmd_gamma(const HleCmdGamma *c)
 static HleCmdOverlay g_ovl;
 static struct {
     VkImage img;
+    VkImageView view;           /* sampled: the colour key's pass (gamma.c) */
     VkDeviceMemory mem;
     uint32_t w, h;
 } g_ovl_img;
@@ -1794,6 +1765,10 @@ static void cmd_overlay(const HleCmdOverlay *c)
     }
     if (g_ovl_img.img && (g_ovl_img.w != c->w || g_ovl_img.h != c->h)) {
         flush_idle();
+        if (g_ovl_img.view) {
+            T.vkDestroyImageView(g_hvk.dev, g_ovl_img.view, NULL);
+            g_ovl_img.view = VK_NULL_HANDLE;
+        }
         T.vkDestroyImage(g_hvk.dev, g_ovl_img.img, NULL);
         T.vkFreeMemory(g_hvk.dev, g_ovl_img.mem, NULL);
         g_ovl_img.img = VK_NULL_HANDLE;
@@ -1805,7 +1780,8 @@ static void cmd_overlay(const HleCmdOverlay *c)
             .format = VK_FORMAT_B8G8R8A8_UNORM, .extent = { c->w, c->h, 1 }, .mipLevels = 1,
             .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
             .tiling = VK_IMAGE_TILING_OPTIMAL,
-            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
         VkMemoryRequirements req;
         if (T.vkCreateImage(g_hvk.dev, &ici, NULL, &g_ovl_img.img) != VK_SUCCESS) {
@@ -1822,6 +1798,13 @@ static void cmd_overlay(const HleCmdOverlay *c)
             return;
         }
         T.vkBindImageMemory(g_hvk.dev, g_ovl_img.img, g_ovl_img.mem, 0);
+        VkImageViewCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_ovl_img.img,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+        if (T.vkCreateImageView(g_hvk.dev, &vci, NULL, &g_ovl_img.view) != VK_SUCCESS) {
+            g_ovl_img.view = VK_NULL_HANDLE;    /* the colour key then can't be applied */
+        }
         g_ovl_img.w = c->w;
         g_ovl_img.h = c->h;
         old = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1839,7 +1822,11 @@ static void cmd_overlay(const HleCmdOverlay *c)
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 }
 
-static void overlay_blit(VkCommandBuffer cb, VkImage dst, uint32_t dw, uint32_t dh)
+/* The overlay over display image dst (dw x dh), which holds frame's top
+ * left sw x sh: blitted, or with its colour key only over the frame's pixels
+ * of the key */
+static void overlay_blit(VkCommandBuffer cb, HleVkSurf *frame, uint32_t sw, uint32_t sh, VkImage dst,
+                         uint32_t dw, uint32_t dh)
 {
     VkImage img = g_ovl_img.img;
     uint32_t tw = g_ovl_img.w, th = g_ovl_img.h;
@@ -1855,6 +1842,24 @@ static void overlay_blit(VkCommandBuffer cb, VkImage dst, uint32_t dw, uint32_t 
     d0y = MIN(MAX(d0y, 0), (int32_t)dh); d1y = MIN(MAX(d1y, 0), (int32_t)dh);
     if (s1x <= s0x || s1y <= s0y || d1x <= d0x || d0y == d1y) {
         return;
+    }
+    if (g_ovl.ckey && g_ovl_img.view) {
+        const int32_t s[4] = { s0x, s0y, s1x, s1y }, d[4] = { d0x, d0y, d1x, d1y };
+        hle_img_barrier(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const bool keyed = hle_overlay_key_pass(cb, g_back.cur, frame, sw, sh, g_ovl_img.view, s, d, g_ovl.key,
+                                                g_ovl.tol, dst, dw, dh);
+        hle_img_barrier(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (keyed) {
+            static bool s_keyed;
+            if (!s_keyed) {
+                s_keyed = true;
+                hle_log("xbased-hle-back", "overlay: %ux%u drawn at %d,%d-%d,%d over the colour key", tw, th,
+                        d0x, d0y, d1x, d1y);
+            }
+            return;
+        }
     }
     hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1880,68 +1885,6 @@ static void overlay_blit(VkCommandBuffer cb, VkImage dst, uint32_t dw, uint32_t 
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
-/* ---- the frame hook (back.h HleFrameHook) ------------------------------- */
-
-static struct {
-    HleFrameHook hook;
-    bool armed;                 /* this swap's frame asked for */
-    VkBuffer buf;               /* its picture, copied at the swap */
-    VkDeviceMemory mem;
-    uint32_t w, h;
-} g_fh;
-
-void hle_back_set_frame_hook(const HleFrameHook *hook)
-{
-    g_fh.hook = hook ? *hook : (HleFrameHook){ 0 };
-}
-
-void hle_back_save_caches(void)
-{
-    hle_pcache_save(true);
-    hle_pipe_flush(true);
-}
-
-/* In the swap's command buffer, once the frame is in its display image (dst,
- * SHADER_READ_ONLY): a copy of it into a host buffer. */
-static void fh_copy(VkCommandBuffer cb, VkImage dst, uint32_t w, uint32_t h)
-{
-    if (!g_fh.armed || g_fh.buf || !rtd_buf((VkDeviceSize)w * h * 4, &g_fh.buf, &g_fh.mem)) {
-        return;
-    }
-    g_fh.w = w;
-    g_fh.h = h;
-    hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                            .imageExtent = { w, h, 1 } };
-    T.vkCmdCopyImageToBuffer(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_fh.buf, 1, &r);
-    hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-}
-
-/* After the swap's submit: the frame to the hook once the GPU reached value. */
-static void fh_deliver(uint64_t n, uint64_t value)
-{
-    const uint8_t *px = NULL;
-    void *map = NULL;
-    if (g_fh.buf) {
-        hle_tl_wait(value);
-        if (T.vkMapMemory(g_hvk.dev, g_fh.mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
-            px = map;
-        }
-    }
-    g_fh.hook.got(n, px, px ? g_fh.w : 0, px ? g_fh.h : 0, g_fh.hook.opaque);
-    if (map) {
-        T.vkUnmapMemory(g_hvk.dev, g_fh.mem);
-    }
-    if (g_fh.buf) {
-        T.vkDestroyBuffer(g_hvk.dev, g_fh.buf, NULL);
-        T.vkFreeMemory(g_hvk.dev, g_fh.mem, NULL);
-        g_fh.buf = VK_NULL_HANDLE;
-    }
-    g_fh.armed = false;
-}
-
 static void cmd_swap_present(const HleCmdSwap *c);
 
 static void cmd_swap(const HleCmdSwap *c)
@@ -1950,14 +1893,9 @@ static void cmd_swap(const HleCmdSwap *c)
     pix_poll();
     g_rtd.active |= rtd_range();
     bool dump = rtd_record(c);
-    const uint64_t n = g_back.st.swaps + 1;     /* the swap that ends the frame */
-    g_fh.armed = g_fh.hook.want && g_fh.hook.want(n, g_fh.hook.opaque);
     cmd_swap_present(c);
     if (dump) {
         rtd_write(c->value);
-    }
-    if (g_fh.armed) {
-        fh_deliver(n, c->value);
     }
     if (g_pix.active) {
         pix_write(c->value);
@@ -1996,14 +1934,13 @@ static void cmd_swap(const HleCmdSwap *c)
  * (hle_vk_lose) as a driver fault would: the game stops, the app says so */
 static void back_props_poll(uint64_t swap)
 {
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     static int64_t next_poll;
     static HleProp log_prop, lose_prop;
     if ((int64_t)swap < next_poll) {
         return;
     }
     next_poll = swap + 3;
-    char v[PROP_VALUE_MAX] = "";
+    char v[NC_PROP_VALUE_MAX] = "";
     if (hle_prop_get("debug.xbased.visall", v) > 0 && g_vis_dbg.all >= 0 &&
         atoi(v) != g_vis_dbg.all) {
         g_vis_dbg.all = atoi(v) != 0;
@@ -2052,7 +1989,6 @@ static void back_props_poll(uint64_t swap)
                 cut == 3 ? "the passes alone" :
                 cut == 4 ? "3-vertex draws scissored to a pixel" : "none");
     }
-#endif
 }
 
 #define SWAP_MIN_NS 2000000
@@ -2105,8 +2041,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
         const uint32_t sh = c->src_h ? MIN(src->h, c->src_h * src->scale) : src->h;
         if (!g_gamma.identity && !g_gamma.off && !hle_disp_gamma_consumer() &&
             hle_gamma_pass(cb, g_back.cur, g_gamma.rgb, src, sw, sh, dst, dw, dh)) {
-            overlay_blit(cb, dst, dw, dh);
-            fh_copy(cb, dst, dw, dh);
+            overlay_blit(cb, src, sw, sh, dst, dw, dh);
             submit(c->value);           /* through the ramp instead of the blit */
             g_back.st.swaps++;
             return;
@@ -2129,8 +2064,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
         hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        overlay_blit(cb, dst, dw, dh);
-        fh_copy(cb, dst, dw, dh);
+        overlay_blit(cb, src, sw, sh, dst, dw, dh);
     }
     submit(c->value);
     g_back.st.swaps++;
@@ -2212,10 +2146,11 @@ static void cmd_readback(const HleCmdReadback *c)
     const HleFmtInfo *fi = s ? hle_fmt_info(s->d.xfmt) : NULL;
     /* Linear-row copies only: a swizzled target (OBJ_CREATE pitch 0, or a
      * non-HLE_FI_LIN format) would get linear rows written over its swizzled
-     * guest data (swizzled readback is P4). An image the GPU never wrote
+     * guest data (swizzled readbacks: pb/pbdraw.c). An image the GPU never wrote
      * (layout UNDEFINED) holds nothing newer than guest memory: skip it so
      * CPU-written data survives. */
-    bool linear = s && s->d.pitch && fi && (fi->flags & HLE_FI_LIN);
+    bool linear = s && fi && ((s->d.pitch && (fi->flags & HLE_FI_LIN)) ||
+                              (c->view && !(fi->flags & (HLE_FI_DEPTH | HLE_FI_DXT))));
     bool written = s && s->img && s->layout != VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t w = s ? (c->w ? c->w : s->d.w) : 0, h = s ? (c->h ? c->h : s->d.h) : 0;
     /* the rows the decoder asked for, the ones the GPU drew (its landing is
@@ -2225,16 +2160,10 @@ static void cmd_readback(const HleCmdReadback *c)
      * old frame, and the title's next write there brought that frame back
      * into the image (a flash of it) */
     const uint32_t rows = c->rows && c->rows < h ? c->rows : h;
-    /* without zero-copy RAM, the arena copy that lands in guest memory */
+    /* the arena copy that lands in guest memory */
     bool fits = c->fb && s && s->texel_bytes && rows &&
                 (uint64_t)c->pitch * (rows - 1) + (uint64_t)w * s->texel_bytes <= c->fb_len;
-    /* ... and with it, the rows the GPU writes in place: inside guest RAM (a surface's offset,
-     * pitch and size are the title's) */
-    const bool in_ram = !g_hram.zero_copy ||
-                        (s && s->texel_bytes && rows &&
-                         (uint64_t)c->pa + (uint64_t)c->pitch * (rows - 1) + (uint64_t)w * s->texel_bytes <=
-                         g_hram.size);
-    if (s && linear && written && in_ram && (g_hram.zero_copy || fits) && hle_surf_ensure(s) &&
+    if (s && linear && written && fits && hle_surf_ensure(s) &&
         (s->aspect & VK_IMAGE_ASPECT_COLOR_BIT) && s->texel_bytes &&
         c->pitch % s->texel_bytes == 0) {
         VkCommandBuffer cb = cb_get();
@@ -2247,18 +2176,13 @@ static void cmd_readback(const HleCmdReadback *c)
             img = hle_surf_down(cb, s, il, 0, 0, w, h);
             il = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         }
-        bool fb = !g_hram.zero_copy;
         VkBufferImageCopy r = {
-            .bufferOffset = fb ? c->fb - 1 : c->pa, .bufferRowLength = c->pitch / s->texel_bytes,
+            .bufferOffset = c->fb - 1, .bufferRowLength = c->pitch / s->texel_bytes,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             .imageExtent = { w, rows, 1 } };
         if (img) {
-            T.vkCmdCopyImageToBuffer(cb, img, il,
-                                     !fb ? g_hram.buf : g_hland.buf ? g_hland.buf : g_harena.buf,
-                                     1, &r);
-            if (fb) {
-                hle_tl_land_copied(c->fb - 1, c->pitch, w * s->texel_bytes, rows);
-            }
+            T.vkCmdCopyImageToBuffer(cb, img, il, g_hland.buf ? g_hland.buf : g_harena.buf, 1, &r);
+            hle_tl_land_copied(c->fb - 1, c->pitch, w * s->texel_bytes, rows);
         }
         VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -2276,15 +2200,106 @@ static void cmd_readback(const HleCmdReadback *c)
     } else {
         if (g_back.st.readback_skips++ < 8) {
             hle_log("xbased-hle-back", "readback of surface %u skipped (linear=%d "
-                    "zero_copy=%d arena copy=%s fmt=0x%x %ux%u aspect %x pitch %u fb_len %u) - "
-                    "guest keeps its memory (P4: swizzled)",
-                    c->surf, linear, g_hram.zero_copy,
+                    "arena copy=%s fmt=0x%x %ux%u aspect %x pitch %u fb_len %u) - "
+                    "guest keeps its memory (swizzled)",
+                    c->surf, linear,
                     !c->fb ? "none" : fits ? "yes" : "too small", s ? s->d.xfmt : 0,
                     s ? s->d.w : 0, s ? s->d.h : 0, s ? (unsigned)s->aspect : 0, c->pitch, c->fb_len);
         }
     }
     if (c->value) {         /* 0: a write-back that rides the next submission */
         submit(c->value);
+    }
+}
+
+/* HLE_COPY_BYTES: s's bytes into d's whole, through a buffer, whatever their
+ * formats (an R5G6B5 target and its L8 view: pb/pbdraw.c byte_twin), the
+ * two of one byte size (rows of as many bytes, as many rows). */
+static struct {
+    VkBuffer buf;
+    VkDeviceMemory mem;
+    VkDeviceSize size;
+} g_bytes;
+
+static void copy_bytes(HleVkSurf *s, HleVkSurf *d)
+{
+    const VkDeviceSize n = (VkDeviceSize)s->w * s->h * s->texel_bytes;
+    const char *why = s->d.parent || d->d.parent || s->general || d->general ? "a level or face" :
+                      !(s->aspect & d->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ? "not colour" :
+                      !s->texel_bytes || !d->texel_bytes || s->h != d->h ||
+                      s->w * s->texel_bytes != d->w * d->texel_bytes ? "sizes differ" :
+                      n > (64u << 20) ? "too large" : NULL;
+    if (!why && n > g_bytes.size) {
+        if (g_bytes.buf) {
+            /* (rare: a larger pair) the open recording may hold a copy
+             * through the old buffer: submitted and done before it goes */
+            flush_idle();
+            T.vkDestroyBuffer(g_hvk.dev, g_bytes.buf, NULL);
+            T.vkFreeMemory(g_hvk.dev, g_bytes.mem, NULL);
+            g_bytes.buf = VK_NULL_HANDLE;
+            g_bytes.size = 0;
+        }
+        VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n,
+                                   .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+        VkMemoryRequirements mr;
+        int mt = -1;
+        if (T.vkCreateBuffer(g_hvk.dev, &bci, NULL, &g_bytes.buf) == VK_SUCCESS) {
+            T.vkGetBufferMemoryRequirements(g_hvk.dev, g_bytes.buf, &mr);
+            mt = hle_vk_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        } else {
+            g_bytes.buf = VK_NULL_HANDLE;
+        }
+        VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .allocationSize = mt >= 0 ? mr.size : 0, .memoryTypeIndex = (uint32_t)mt };
+        if (mt < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &g_bytes.mem) != VK_SUCCESS ||
+            T.vkBindBufferMemory(g_hvk.dev, g_bytes.buf, g_bytes.mem, 0) != VK_SUCCESS) {
+            if (g_bytes.buf) {
+                T.vkDestroyBuffer(g_hvk.dev, g_bytes.buf, NULL);
+                g_bytes.buf = VK_NULL_HANDLE;
+            }
+            why = "no buffer";
+        } else {
+            g_bytes.size = n;
+        }
+    }
+    if (why) {
+        if (g_back.st.copy_skips++ < 8) {
+            hle_log("xbased-hle-back", "byte copy %u -> %u skipped: %s", s->id, d->id, why);
+        }
+        return;
+    }
+    VkCommandBuffer cb = cb_get();
+    hle_surf_transition(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy rs = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { s->w, s->h, 1 } };
+    T.vkCmdCopyImageToBuffer(cb, s->img, s->layout, g_bytes.buf, 1, &rs);
+    VkMemoryBarrier2 mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT };
+    VkDependencyInfo di = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                            .pMemoryBarriers = &mb };
+    T.vkCmdPipelineBarrier2(cb, &di);
+    hle_surf_transition(cb, d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy rd = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { d->w, d->h, 1 } };
+    T.vkCmdCopyBufferToImage(cb, g_bytes.buf, d->img, d->layout, 1, &rd);
+    /* the next copy writes the buffer after this one read it */
+    VkMemoryBarrier2 mb2 = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                             .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                             .srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+                             .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                             .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT };
+    VkDependencyInfo di2 = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                             .pMemoryBarriers = &mb2 };
+    T.vkCmdPipelineBarrier2(cb, &di2);
+    hle_surf_written(d);
+    g_back.st.copies++;
+    static unsigned s_told;
+    if (s_told++ < 4) {
+        hle_log("xbased-hle-back", "byte copy: surface %u's bytes (%ux%u fmt %d) into %u (%ux%u fmt %d)", s->id,
+                s->w, s->h, (int)s->fmt, d->id, d->w, d->h, (int)d->fmt);
     }
 }
 
@@ -2306,6 +2321,10 @@ static void cmd_copy(const HleCmdCopy *c)
         if (g_back.st.copy_skips++ < 8) {
             hle_log("xbased-hle-back", "copy %u -> %u skipped: %s", c->src, c->dst, why);
         }
+        return;
+    }
+    if (c->resolve == HLE_COPY_BYTES) {
+        copy_bytes(s, d);
         return;
     }
     VkImageCopy2 cr[HLE_CMD_MAX_RECTS];
@@ -2393,8 +2412,7 @@ static void cmd_upload(const HleCmdUpload *c)
 {
     close_pass();
     HleVkSurf *d = hle_surf_get(c->dst);
-    const char *why = !d ? "no surface" : !g_hram.zero_copy && !c->arena ? "guest RAM not mapped" :
-                      d->d.parent ? "a level or face" : !hle_surf_ensure(d) ? "no image" :
+    const char *why = !d ? "no surface" : !c->arena ? "no arena copy" : d->d.parent ? "a level or face" : !hle_surf_ensure(d) ? "no image" :
                       !(d->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ? "not colour" :
                       !d->texel_bytes || c->pitch % d->texel_bytes ? "pitch" : NULL;
     int32_t k = d ? (int32_t)MAX(d->scale, 1u) : 1, n = 0;
@@ -2413,14 +2431,14 @@ static void cmd_upload(const HleCmdUpload *c)
         }
         hle_img_barrier(cb, tmp, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        /* the rows in guest RAM, or their copy in the arena (from lo) */
+        /* the rows' copy in the arena (from lo) */
         const uint32_t at = c->pa + (uint32_t)r->y1 * c->pitch + (uint32_t)r->x1 * d->texel_bytes;
         VkBufferImageCopy bc = {
-            .bufferOffset = c->arena ? (VkDeviceSize)(c->arena - 1) + (at - c->lo) : at,
+            .bufferOffset = (VkDeviceSize)(c->arena - 1) + (at - c->lo),
             .bufferRowLength = c->pitch / d->texel_bytes,
             .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             .imageExtent = { (uint32_t)w, (uint32_t)h, 1 } };
-        T.vkCmdCopyBufferToImage(cb, c->arena ? g_harena.buf : g_hram.buf, tmp,
+        T.vkCmdCopyBufferToImage(cb, g_harena.buf, tmp,
                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
         hle_img_barrier(cb, tmp, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -2604,7 +2622,7 @@ static void dispatch(const HleCmdHdr *h)
         break;
     case HLE_OP_VIS_END:  cmd_vis_end(p); break;
     case HLE_OP_TEX:
-        close_pass_why(PE_TEX);                 /* uploads never split a pass (P3 Task 9 hoists) */
+        close_pass_why(PE_TEX);                 /* uploads never split a pass */
         hle_draw_cmd_tex(p, cb_get());
         break;
     case HLE_OP_DRAW: {
@@ -2615,44 +2633,47 @@ static void dispatch(const HleCmdHdr *h)
         if (fbrt && !fbrt->general && !fbrt->local_read) {
             fbrt->local_read = true;
             close_pass_why(PE_LREAD);
-        }
-        /* an EQUAL pass reading the depth buffer (hle_draw_zeq): the same */
-        unsigned zq = hle_draw_zeq(p, g_back.ds);
-        HleVkSurf *zds = zq ? hle_surf_get(g_back.ds) : NULL;
-        if (zds && !zds->general && !zds->local_read) {
-            zds->local_read = true;
-            close_pass_why(PE_LREAD);
+        } else if (fbrt && g_back.pass_open && g_back.pass_loop) {
+            close_pass_why(PE_LREAD);            /* (a feedback loop's pass: not in local read) */
         }
         if (hle_draw_tex_needs_prep(p, g_back.rt)) {
             close_pass_why(PE_PREP);             /* sampled render targets change layout */
-            hle_draw_tex_prep(p, g_back.rt, cb_get());
+            VkCommandBuffer pcb = cb_get();
+            hle_draw_tex_prep(p, g_back.rt, pcb, g_back.cur);
         }
         /* combiner stages reading the target at their own coordinates: a
          * copy of it, made outside the pass */
         bool snap = hle_draw_snap_needed(p, g_back.rt);
+        /* or the target itself: a pass in its feedback loop layout, opened after
+         * whatever the pass before drew or cleared (a clear still pending in a
+         * pass of its own first), the earlier writes then seen wherever the
+         * stages read (vk/surf.c hle_surf_transition) */
+        const bool loop = snap && !fbrt && hle_draw_loop_ok(p, g_back.rt);
+        if (loop) {
+            if (g_back.pass_open ? !g_back.pass_loop || g_back.pass_used : g_back.pend_clear) {
+                close_pass_why(PE_LOOP);
+            }
+            g_back.want_loop = true;
+            hle_draw_loop_begin(g_back.rt);
+            snap = false;
+        }
         if (snap) {
             close_pass_why(PE_COPY);
             hle_draw_snap(cb_get(), hle_surf_get(g_back.rt));
         }
         if (g_hle_gpucut == 3) {
             if (!g_back.pass_open) {
-                open_pass(true);        /* debug: the passes alone, no draw state */
+                open_pass();            /* debug: the passes alone, no draw state */
             }
-        } else if (g_back.pass_open || open_pass(hle_draw_lrz_off())) {
+        } else if (g_back.pass_open || open_pass()) {
             vis_draw(g_back.fr[g_back.cur].cb);
-            VkImageView zv = zds ? hle_zread_depth_view(zds) : VK_NULL_HANDLE;
-            if (fbrt || zv) {
-                /* the depth read waits for the pass's depth writes since the last */
-                bool zbar = zv && zds->wgen != g_back.zeq_wgen;
-                hle_draw_fb_bind(g_back.fr[g_back.cur].cb, fbrt, zds, zv, zbar);
-                if (zbar) {
-                    g_back.zeq_wgen = zds->wgen;
-                }
+            if (fbrt) {
+                hle_draw_fb_bind(g_back.fr[g_back.cur].cb, fbrt);
                 g_pt.fb++;
             }
-            g_hle_zeq = zv ? zq : 0;
             hle_draw_cmd_draw(p, g_back.fr[g_back.cur].cb, g_back.rt, g_back.ds, &g_back.vp);
             g_back.st.draws++;
+            g_back.pass_used = true;
             if (g_pix.active) {
                 pix_after(p);
             }
@@ -2662,6 +2683,10 @@ static void dispatch(const HleCmdHdr *h)
         if (snap) {
             hle_draw_snap_end();
         }
+        if (loop) {
+            hle_draw_loop_end();
+            g_back.want_loop = false;
+        }
         break;
     }
     default:
@@ -2670,7 +2695,6 @@ static void dispatch(const HleCmdHdr *h)
     }
 }
 
-#if defined(__x86_64__)
 #include <cpuid.h>
 #include <x86intrin.h>
 
@@ -2716,7 +2740,11 @@ static void x86_wait_line(const volatile uint32_t *p, uint32_t seen)
         }
     }
 }
-#endif
+
+void hle_wait_line(const volatile uint32_t *p, uint32_t seen)
+{
+    x86_wait_line(p, seen);
+}
 
 /* After draining: up to ~200 us waiting for the producer's next publish, in
  * WFE on the ring head (its store clears the exclusive monitor; interrupts
@@ -2725,26 +2753,6 @@ static void x86_wait_line(const volatile uint32_t *p, uint32_t seen)
  * never sleeps, so its commits never pay a futex wake. */
 static bool ring_wait_brief(HleRing *r, uint32_t seen)
 {
-#if defined(__aarch64__)
-    uint64_t f, t0, t;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0));
-    for (;;) {
-        uint32_t h;
-        __asm__ volatile("ldaxr %w0, [%1]" : "=r"(h) : "r"(&r->head) : "memory");
-        if (h != seen) {
-            return true;
-        }
-        if (hle_atomic_read(&g_pend.urgent)) {
-            return false;                       /* a guest waits: submit now */
-        }
-        __asm__ volatile("wfe" ::: "memory");
-        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
-        if (t - t0 > f / 5000) {
-            return false;
-        }
-    }
-#elif defined(__x86_64__)
     /* x86: the same wait on the head's line, in AMD's MONITORX/MWAITX
      * (Zen) or Intel's UMONITOR/UMWAIT (WAITPKG), else PAUSE. Returning at
      * once, the render thread slept after every draw and each commit paid
@@ -2762,9 +2770,6 @@ static bool ring_wait_brief(HleRing *r, uint32_t seen)
             return false;
         }
     }
-#else
-    return false;
-#endif
 }
 
 /* What finished GPU work frees: destroyed surfaces, retired textures and
@@ -2778,6 +2783,8 @@ static void reap(void)
         hle_surf_reap(done);
         hle_draw_tex_reap(done);
         vis_reap(done);
+    } else if (hle_draw_tex_due()) {
+        hle_draw_tex_reap(done);        /* the ones left by the last look (#588) */
     }
 }
 
@@ -2909,6 +2916,12 @@ static void *render_thread(void *opaque)
     return NULL;
 }
 
+/* Whether a draw may join strips with primitive restart (HleCmdDraw.restart) */
+bool hle_back_restart_ok(void)
+{
+    return g_hvk.caps.eds2;
+}
+
 int hle_back_start(void)
 {
     if (g_back.running) {
@@ -2923,9 +2936,11 @@ int hle_back_start(void)
         }
         return r;
     }
-    /* DXT decoded on the way in (no BC: pbres.c) takes four to eight times the bytes */
-    const char *what = hle_vk_guest_ram_init() ? "guest RAM" :
-                       hle_vk_arena_init(g_hvk.caps.bc ? 32u << 20 : 64u << 20) ? "the upload arena" :
+    /* DXT decoded on the way in (no BC: pbres.c) takes four to eight times the
+     * bytes. 64 MiB: 007 Everything or Nothing's courtyard took 80 MiB a frame,
+     * and 32 had the decoder waiting on the GPU for room every frame; larger
+     * ran slower (the copies' cache, 39 fps at 128 and 256 against 43, #429) */
+    const char *what = hle_vk_arena_init(g_hvk.caps.bc ? 64u << 20 : 128u << 20) ? "the upload arena" :
                        hle_vk_land_init(16u << 20) ? "the readback buffer" :
                        hle_fe_init() ? "the front end" :
                        hle_tl_init(on_complete) ? "the timeline" :
@@ -2959,7 +2974,7 @@ int hle_back_start(void)
     hle_batch_init();
     hle_disp_setup();
     hle_vk_set_ready();                 /* the window's presenter may start */
-    hle_log("xbased-hle-back", "back end started (zero_copy=%d)", g_hram.zero_copy);
+    hle_log("xbased-hle-back", "back end started");
     return 0;
 }
 
@@ -2986,9 +3001,6 @@ void hle_back_urgent(void)
 {
     if (g_back.running) {
         hle_atomic_set(&g_pend.urgent, 1);
-#if defined(__aarch64__)
-        __asm__ volatile("sev" ::: "memory");  /* out of ring_wait_brief's WFE */
-#endif
         hle_event_set(&g_back.kick);
     }
 }

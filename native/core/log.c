@@ -1,14 +1,19 @@
 /*
- * xbased native core — logging to stderr and the Android log.
+ * xbased native core — logging (stderr, the log file).
  */
 #include "native/core/nc.h"
 
 #include <stdio.h>
 #include <unistd.h>
 
-#ifdef __ANDROID__
-#include <android/log.h>
-#endif
+/* the log's own file where stderr can't be turned into one (the Xbox: an
+ * app there has no standard streams, so freopen left xbased.log empty) */
+static FILE *g_log_file;
+
+void nc_log_set_file(FILE *f)
+{
+    g_log_file = f;
+}
 
 void nc_log(const char *tag, const char *fmt, ...)
 {
@@ -17,10 +22,7 @@ void nc_log(const char *tag, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    fprintf(stderr, "%s: %s\n", tag, buf);
-#ifdef __ANDROID__
-    __android_log_write(ANDROID_LOG_INFO, tag, buf);
-#endif
+    fprintf(g_log_file ? g_log_file : stderr, "%s: %s\n", tag, buf);
 }
 
 void nc_dump_line(int fd, const char *line, size_t len)

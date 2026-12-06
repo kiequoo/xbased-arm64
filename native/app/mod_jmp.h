@@ -16,7 +16,7 @@
 
 typedef struct JmpInfo {
     uint32_t title_id;          /* version='s, 0 when it names none */
-    char notes[256];            /* notes= (its "<br>"s as spaces) */
+    char notes[256];            /* notes= (its <br>s as spaces, its <b>s out) */
     char author[96];
 } JmpInfo;
 

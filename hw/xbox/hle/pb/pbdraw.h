@@ -21,6 +21,16 @@ void hle_pbd_stop(void);
 void hle_pbd_method(uint32_t m, uint32_t v);
 /* n data words of one packet (method m, then +4 each unless noninc). */
 void hle_pbd_run(uint32_t m, bool noninc, const uint32_t *w, uint32_t n);
+/* Strips drawn back to back joined into one draw (pbdraw.c join_*): while
+ * g_pbd_join_on, hle_pbd_join_check before each method or run the decoder
+ * takes (kelvin: the 3D object's), which draws what was joined unless the
+ * method continues it; hle_pbd_join_flush draws it. */
+extern bool g_pbd_join_on;
+void hle_pbd_join_check(uint32_t m, uint32_t v, bool kelvin);
+void hle_pbd_join_flush(void);
+/* A strip begun: its indices, its end and the next one's begin at once
+ * (pbmode.c do_strip); false: not taken so */
+bool hle_pbd_strip(uint32_t prim, const uint32_t *w, uint32_t k, bool odd, uint32_t oddv);
 /* Decode thread: the guest pointed the display at pa (PCRTC_START). A
  * title that flips that way itself, with no FLIP_INCREMENT_WRITE since the
  * last time (Riddick), gets the render target there presented; flip: D3D's
@@ -44,7 +54,7 @@ uint64_t hle_pbd_display_repeats(void);
 uint64_t hle_pbd_const_reuses(void);
 /* debug: vertex ranges read in place and copied; submissions closed for a
  * barrier's waiter; DRAW_ARRAYS drawn without indices (one run in order) */
-void hle_pbd_vb_counts(uint64_t *in_place, uint64_t *copied, uint64_t *bnd_kicks, uint64_t *unindexed);
+void hle_pbd_vb_counts(uint64_t *copied, uint64_t *bnd_kicks, uint64_t *unindexed);
 /* debug: small targets copied back to guest memory (writeback_small) */
 uint64_t hle_pbd_writebacks(void);
 /* Decode thread, between methods: a guest store waits for `value` (the
@@ -103,6 +113,10 @@ void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t ox, uint32_t oy, uint32_
 /* Decode thread: a fence (a semaphore release, a report, the push buffer
  * consumed): the images of targets the guest reads (learned) landed for it. */
 void hle_pbd_fence(void);
+/* Decode thread, at the back end's semaphore release before the guest sees
+ * it: the bound small target drawn since its last writeback back in memory,
+ * the guest's reads of it held till it lands. */
+void hle_pbd_fence_target(void);
 /* Decode thread: GET_REPORT for the visibility test that SET_ZPASS_PIXEL_
  * COUNT_ENABLE opened: the back end writes its report at pa (time stamp,
  * pixels, status 0) once the GPU ran its draws. False when nothing can
@@ -111,6 +125,10 @@ bool hle_pbd_vis_report(uint32_t pa);
 /* Decode thread: the push buffer is consumed up to PUT (or stalled): reports
  * still unsubmitted go to the GPU now, kept memory goes back (hle_pbd_keep). */
 void hle_pbd_idle(void);
+/* Any thread: the guest saw the GPU idle (NV_PGRAPH_STATUS read, the FIFO
+ * consumed to PUT): the next program vertex takes the first of the places
+ * its fog is left in (pbdraw.c g_fogc). */
+void hle_pbd_idle_seen(void);
 /* The decoder stalled (on a flip, a trap or a closed FIFO): the memory a title
  * keeps for the next one written back now, as hle_pbd_idle would once idle
  * (the title rebooting waits on it; stalled, the decoder is not getting there) */
