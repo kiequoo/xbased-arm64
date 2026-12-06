@@ -201,23 +201,15 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
         break;
     default:
         /* A standard-definition frame (640x480, 720x480, 640x576, 720x576:
-         * under 16:10) is the TV's whole 4:3 picture, whatever its pixel
-         * count (the XDK's video modes: all four are native resolutions of
-         * one picture; 720x480 at its own 3:2 was 12 % too wide, PAL's
-         * 576 lines 6 to 17 % too narrow), or anamorphic 16:9: 16:9 only
-         * for a title that draws it, 4:3 for one that doesn't, whatever
-         * the console's setting. The title's own D3DPRESENTFLAG_WIDESCREEN
-         * (native/kernel/ex.c nc_kernel_av_title_scan: the one choice that
-         * holds at 480p, whose AV mode is the same for both shapes); else,
-         * on a standard-definition output, the AV mode's WSS flag (bit 28,
-         * which D3D sets from it); else the console's setting. A frame
-         * fills its shape: the 10x11 pixel modes
-         * (D3DPRESENTFLAG_10X11PIXELASPECTRATIO, which on a TV leave 32
-         * pixels of black at each side) take the whole of it too. */
-        if (fa < 1.6f) {
-            const uint32_t t = nc_dev_nv2a_av_title(), m = nc_dev_nv2a_av_mode();
-            const bool wide = t ? t == 2 : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0 : g_widescreen;
-            fa = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
+         * under 16:10) on a console set to widescreen is anamorphic 16:9:
+         * the game draws a wider picture into the frame and the TV stretches
+         * it. Many widescreen games read the console's EEPROM setting and
+         * adjust their field of view without setting D3DPRESENTFLAG_WIDESCREEN,
+         * so the advisory flag is not a reliable discriminator. Games whose
+         * own 16:9 shows less of their picture (ex.c title_no_widescreen,
+         * e.g. Crash Tag Team Racing) are opted out via nc_dev_nv2a_no_widescreen. */
+        if (fa < 1.6f && g_widescreen && !nc_dev_nv2a_no_widescreen()) {
+            fa = 16.0f / 9.0f;
         }
         break;
     }

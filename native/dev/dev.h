@@ -25,12 +25,14 @@ void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32
  * flag and the register table index (the picture's shape: app/present.c) */
 void nc_dev_nv2a_av_mode_set(uint32_t mode);
 uint32_t nc_dev_nv2a_av_mode(void);
-/* The title's own shape, from its D3DPRESENT_PARAMETERS.Flags as D3D set the
- * mode (native/kernel/ex.c): 0 not known, 1 4:3, 2 16:9 (D3DPRESENTFLAG_WIDESCREEN) */
+/* The title's own shape, saved/loaded with savestates (v3+): 0 not known,
+ * 1 4:3, 2 16:9. Not used for presentation (see nc_dev_nv2a_no_widescreen). */
 void nc_dev_nv2a_av_title_set(uint32_t shape);
 uint32_t nc_dev_nv2a_av_title(void);
-/* ... as the title (its id) last had it, in this or an earlier run (0: never seen) */
-uint32_t nc_dev_nv2a_av_title_remembered(void);
+/* Whether the running title must not be shown as 16:9 even when the console
+ * widescreen setting is on (ex.c title_no_widescreen: Crash Tag Team Racing). */
+void nc_dev_nv2a_set_no_widescreen(bool on);
+bool nc_dev_nv2a_no_widescreen(void);
 /* The titles that run at their own frame rate whatever the options say
  * (uncapped, their threads race): 1 for one of them. _pace sets it for the
  * title that boots, the vblank then never comes early for it. */

@@ -645,9 +645,6 @@ unsigned nc_io_cache_partitions(void);
  * context the guest CPU starts from. */
 void nc_kstate_capture_frame(NcKernel *k, const NcFrame *f, bool idle);
 const NcCpuContext *nc_kstate_start_context(NcKernel *k);
-/* The title's own shape (16:9 or 4:3) from its presentation parameters in RAM
- * (ex.c): at each display mode, and once a state has loaded */
-void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f);
 /* Refreshes KeTickCount, KeInterruptTime and KeSystemTime. */
 void nc_ke_update_time(NcKernel *k);
 /* The same at a kernel entry, from the published time (no clock read) when
