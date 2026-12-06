@@ -539,6 +539,9 @@ static uint8_t *eeprom(NcKernel *k)
             nc_log("xbased-native", "ex: widescreen off for %08x: its own 16:9 shows less of its picture",
                    k->title_id);
         }
+        /* Tell the presenter whether this title's 16:9 is suppressed so it
+         * keeps 4:3 presentation even when the console widescreen bit is on. */
+        nc_dev_nv2a_set_no_widescreen(title_no_widescreen(k->title_id));
         if (g_language) {
             nc_wr32(g_eeprom + 0x90, (uint32_t)g_language);
         }
@@ -941,90 +944,6 @@ static uint64_t AvSendTVEncoderOption(NcKernel *k, NcFrame *f, const uint32_t *a
     return 0;
 }
 
-/* The title's own shape, 16:9 or 4:3: D3DPRESENT_PARAMETERS.Flags'
- * D3DPRESENTFLAG_WIDESCREEN (0x10), which a title that draws anamorphic 16:9
- * sets (the XDK: "set this flag if the title is supporting widescreen mode").
- * The AV mode tells it only on a standard-definition output (its WSS flag,
- * which D3D sets from it); a 480p or HD mode is the same for both shapes (the
- * XDK's mode table: AV_MODE_640x480_TO_480P with and without
- * AV_FLAGS_WIDESCREEN), and D3D sets the mode from no frame that still holds
- * the parameters. A title keeps them for its Reset (a global in its data, or
- * on its heap): the structure is found in RAM by its shape, a display mode's
- * size, a back buffer count of 0 - 3, Windowed and EnableAutoDepthStencil 0
- * or 1, a format, no flag but D3D's own (0x3F1), a refresh of 0, 50 or 60.
- * Of several, the one whose PROGRESSIVE and 10X11PIXELASPECTRATIO flags fit
- * the AV mode (0: none). Hitman Blood Money at 480p (0x150: widescreen,
- * progressive, 10x11), Hitman 2 on a standard-definition output (0x130, the
- * mode's WSS set), Vice City (0x20, no WSS). */
-static bool present_params(const uint8_t *p)
-{
-    const uint32_t w = nc_rd32(p), h = nc_rd32(p + 4), fmt = nc_rd32(p + 8), count = nc_rd32(p + 12);
-    const uint32_t windowed = nc_rd32(p + 28), autods = nc_rd32(p + 32), flags = nc_rd32(p + 40);
-    const uint32_t hz = nc_rd32(p + 44);
-    return (w == 640 || w == 720 || w == 1280 || w == 1920) && (h == 480 || h == 576 || h == 720 || h == 1080) &&
-           fmt && fmt < 0x80 && count <= 3 && windowed <= 1 && autods <= 1 && !(flags & ~0x3F1u) &&
-           (hz == 0 || hz == 50 || hz == 60);
-}
-
-/* ... or on the frames above the call (their first 4 KiB: the structure, or a
- * pointer to it), as D3D sets the mode from a title's CreateDevice or Reset
- * with the parameters a local (XIII: 0x101) */
-static uint32_t stack_present_flags(NcKernel *k, NcFrame *f)
-{
-    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
-    for (uint32_t i = 0; i < 1024; i++) {
-        const uint32_t s = esp + 4 * i;
-        if (nc_vm_phys(k->vm, s) == UINT32_MAX) {
-            break;
-        }
-        const uint32_t v = nc_vm_rd32(k->vm, s);
-        for (int j = 0; j < 2; j++) {
-            const uint32_t at = j ? s : v;
-            const uint32_t pa = (at & 3) ? UINT32_MAX : nc_vm_phys(k->vm, at);
-            if (pa != UINT32_MAX && nc_vm_phys(k->vm, at + 0x30) == pa + 0x30 && present_params(k->vm->ram + pa)) {
-                return nc_rd32(k->vm->ram + pa + 40);
-            }
-        }
-    }
-    return UINT32_MAX;
-}
-
-void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f)
-{
-    const uint32_t sf = f ? stack_present_flags(k, f) : UINT32_MAX;
-    if (sf != UINT32_MAX) {
-        nc_dev_nv2a_av_title_set(sf & 0x10u ? 2 : 1);
-        nc_log("xbased-native", "av: the title's presentation flags %08x (its call): %s", sf,
-               sf & 0x10u ? "16:9" : "4:3");
-        return;
-    }
-    const uint8_t *ram = k->vm->ram;
-    const uint32_t m = nc_dev_nv2a_av_mode(), reg = (m >> 16) & 0xFFu;
-    const bool hd = (m & 0x80000000u) != 0, fpar = reg >= 0x0F && reg <= 0x12;
-    uint32_t best = UINT32_MAX;
-    int best_score = -1;
-    for (uint32_t pa = 0; pa + 0x34 <= k->vm->ram_size; pa += 4) {
-        const uint32_t w = nc_rd32(ram + pa);
-        if ((w != 640 && w != 720 && w != 1280 && w != 1920) || !present_params(ram + pa)) {
-            continue;
-        }
-        const uint32_t fl = nc_rd32(ram + pa + 40);
-        const int score = !m ? 0 : (hd == ((fl & 0x40u) != 0)) * 2 + (fpar == ((fl & 0x100u) != 0));
-        if (score > best_score) {
-            best_score = score;
-            best = fl;
-        }
-    }
-    if (best == UINT32_MAX) {
-        /* (the shape the title gave at an earlier mode stays: XIII and Conker
-         * set the mode again later with no parameters left in reach) */
-        nc_log("xbased-native", "av: the title's presentation parameters not found");
-    } else {
-        nc_dev_nv2a_av_title_set(best & 0x10u ? 2 : 1);
-        nc_log("xbased-native", "av: the title's presentation flags %08x: %s", best, best & 0x10u ? "16:9" : "4:3");
-    }
-}
-
 /* AvSetDisplayMode(RegisterBase, Step, Mode, Format, Pitch, FrameBuffer) */
 static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
@@ -1035,15 +954,6 @@ static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
         nc_dev_nv2a_refresh(a[2] & 0x40000000u ? 50 : 60);
         nc_dev_nv2a_av_mode_set(a[2]);
         nc_dev_nv2a_display_mode(a[4], a[3], a[2] & 0x40000000u ? 50 : 60, a[5]);
-        nc_kernel_av_title_scan(k, f);
-    } else if (a[5] && !nc_dev_nv2a_av_title()) {
-        /* No mode (the one the dashboard set stays): Dead or Alive 3's D3D
-         * passes 0 at every call, its parameters on the frames above it all
-         * the same (flags 0x50: 16:9). Unscanned, its shape was the console's
-         * setting from its disc, and a state made so (no shape in it) came
-         * back 4:3: the load's RAM scan (kstate.c) took another structure
-         * of that shape first. */
-        nc_kernel_av_title_scan(k, f);
     }
     return 0;
 }

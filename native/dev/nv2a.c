@@ -1019,7 +1019,6 @@ static uint64_t g_frame_due_ns;     /* uncapped: the instant the limit's last fr
 static uint64_t g_trap_slot_ns;     /* a trap's handler's next flip: its slot (hle_host_flip_slot; 0: none) */
 static uint64_t g_trap_every_ns;    /* ... and its pace */
 static volatile int g_own_pace;     /* the title runs at its own rate whatever the options say */
-static uint32_t g_title_id;         /* the title that boots (nc_dev_nv2a_title_pace) */
 
 /* The titles that break with their frame rate lifted (Up to 60, Up to 120,
  * Unlocked, fast forward too): it stays their own, and their game settings
@@ -1061,7 +1060,6 @@ int nc_dev_nv2a_title_pace_mode(uint32_t title_id, const char *name)
 
 void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name)
 {
-    g_title_id = title_id;
     hle_kelvin_title(title_id, name);
     g_own_pace = nc_dev_nv2a_title_pace_mode(title_id, name);
     if (g_own_pace) {
@@ -1659,94 +1657,32 @@ uint32_t nc_dev_nv2a_av_mode(void)
     return __atomic_load_n(&g_av_mode, __ATOMIC_RELAXED);
 }
 
+/* The title's shape, kept for savestates (v3+). Not used for presentation;
+ * see nc_dev_nv2a_no_widescreen for the per-title presentation override. */
 static uint32_t g_av_title;
-
-/* Each title's shape as last seen (1 4:3, 2 16:9), kept across runs in the
- * HLE cache's folder (shapes.txt, "<title id> <shape>" lines): a savestate
- * from before the shape was saved in it (NV2A v1, v2) has nothing that tells
- * at 480p, whose AV mode is the same for both, and its title doesn't set the
- * mode again. Buffy the Vampire Slayer and XIII, 4:3 at 480p, came up 16:9
- * (the console's setting) from every such state. */
-#define SHAPES_MAX 4096
-
-static unsigned shapes_read(uint32_t (*e)[2], unsigned cap)
-{
-    char path[512];
-    snprintf(path, sizeof(path), "%sshapes.txt", hle_host_base_path());
-    FILE *f = fopen(path, "r");
-    unsigned n = 0;
-    if (f) {
-        unsigned id, shape;
-        while (n < cap && fscanf(f, "%x %u", &id, &shape) == 2) {
-            e[n][0] = id;
-            e[n][1] = shape;
-            n++;
-        }
-        fclose(f);
-    }
-    return n;
-}
-
-static void shape_remember(uint32_t id, uint32_t shape)
-{
-    static uint32_t s_id, s_shape;      /* the last one written (a title sets the mode again and again) */
-    if (!id || !shape || (id == s_id && shape == s_shape)) {
-        return;
-    }
-    s_id = id;
-    s_shape = shape;
-    static uint32_t e[SHAPES_MAX][2];
-    unsigned n = shapes_read(e, SHAPES_MAX), i = 0;
-    while (i < n && e[i][0] != id) {
-        i++;
-    }
-    if (i < n && e[i][1] == shape) {
-        return;
-    }
-    if (i == n) {
-        if (n == SHAPES_MAX) {
-            return;
-        }
-        n++;
-    }
-    e[i][0] = id;
-    e[i][1] = shape;
-    char path[512], tmp[520];
-    snprintf(path, sizeof(path), "%sshapes.txt", hle_host_base_path());
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) {
-        return;
-    }
-    for (unsigned k = 0; k < n; k++) {
-        fprintf(f, "%08X %u\n", e[k][0], e[k][1]);
-    }
-    fclose(f);
-    remove(path);
-    rename(tmp, path);
-}
-
-uint32_t nc_dev_nv2a_av_title_remembered(void)
-{
-    static uint32_t e[SHAPES_MAX][2];
-    const unsigned n = shapes_read(e, SHAPES_MAX);
-    for (unsigned i = 0; i < n; i++) {
-        if (e[i][0] == g_title_id && (e[i][1] == 1 || e[i][1] == 2)) {
-            return e[i][1];
-        }
-    }
-    return 0;
-}
 
 void nc_dev_nv2a_av_title_set(uint32_t shape)
 {
     __atomic_store_n(&g_av_title, shape, __ATOMIC_RELAXED);
-    shape_remember(g_title_id, shape);
 }
 
 uint32_t nc_dev_nv2a_av_title(void)
 {
     return __atomic_load_n(&g_av_title, __ATOMIC_RELAXED);
+}
+
+/* Whether the running title must not be shown as 16:9 even when the console
+ * widescreen setting is on (ex.c title_no_widescreen: Crash Tag Team Racing). */
+static bool g_no_widescreen;
+
+void nc_dev_nv2a_set_no_widescreen(bool on)
+{
+    g_no_widescreen = on;
+}
+
+bool nc_dev_nv2a_no_widescreen(void)
+{
+    return g_no_widescreen;
 }
 
 void nc_dev_nv2a_vblank_multiply(unsigned n)

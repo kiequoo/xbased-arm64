@@ -79,6 +79,21 @@ The same guard applies to `dsp_rec_selftest` in `gp_ep.c` (dev-only, but wraps
 the same x86-64 JIT). If upstream ever adds a non-x86-64 backend for the DSP
 this guard can be removed.
 
+**`native/app/present.c` — auto-aspect widescreen detection**
+Our fork intentionally reverts the auto-aspect branch (`NC_ASPECT_AUTO` in `place()`) to
+hakuX behaviour: a standard-def frame with the console widescreen setting on is
+presented as 16:9 (`if (fa < 1.6f && g_widescreen && !nc_dev_nv2a_no_widescreen())`).
+
+**Do not reinstate upstream's `nc_kernel_av_title_scan` logic on merge.** Upstream's
+per-title D3DPRESENT_PARAMETERS scan incorrectly locks games like Vice City and SSX3 to
+4:3 because they render anamorphic off the EEPROM widescreen bit without setting
+`D3DPRESENTFLAG_WIDESCREEN`. Upstream issue: `crazyriddler/xbased#532`.
+
+The `title_no_widescreen()` hardcode in `ex.c` (Crash Tag Team Racing) is preserved and
+wired to the presenter via `nc_dev_nv2a_set_no_widescreen()` / `nc_dev_nv2a_no_widescreen()`
+in `native/dev/nv2a.c` + `dev.h`. When upstream adds new entries to `title_no_widescreen`,
+the wiring just works — no other changes needed.
+
 ## PR workflow
 
 **Own changes only** use PRs:
@@ -122,7 +137,7 @@ Requires: `sudo pacman -S aarch64-linux-gnu-gcc aarch64-linux-gnu-glibc aarch64-
 
 ## Test device
 
-AYN Odin 3 running Armada OS: `ssh armada@192.168.68.34`
+AYN Odin 3 running Armada OS: `ssh armada@192.168.68.28`
 AppImage at `~/Applications/xbased.AppImage`
 
 ## Commit style
