@@ -191,6 +191,27 @@ void nc_cpu_code_ready(void);
 /* The faulting access was a write (the front end's exception handler noted it). */
 bool nc_cpu_fault_is_write(const void *ucontext);
 
+#if defined(__aarch64__)
+/* At the end of a system op: the first time the running thread's x87 control
+ * word selects single precision, FEX's reduced x87 starts rounding to it
+ * (translations made from now on) and every translation so far is dropped;
+ * true that once. Titles that never select it keep the plain reduced x87. */
+bool nc_cpu_x87_single_check(NcCpu *cpu);
+/* Whether a thread selected x87 single precision (nc_cpu_x87_single_check),
+ * and selecting it again in a new run (a savestate's). */
+bool nc_cpu_x87_single(NcCpu *cpu);
+void nc_cpu_x87_single_restore(NcCpu *cpu);
+/* A SIGBUS (si_code code) in translated guest code: an atomic access the host
+ * can't make at that alignment (a locked x86 instruction at an address its
+ * size doesn't divide), done by FEX's unaligned-access handler, which moves
+ * the faulting context's PC past it. True if handled. */
+bool nc_cpu_unaligned_fault(NcCpu *cpu, int code, void *ucontext);
+/* A fault in the call-ret shadow stack's guard pages (unbalanced guest
+ * CALL/RET, e.g. across guest thread switches): resets its pointer in the
+ * faulting context (a ucontext_t *) as FEX's front ends do. True if handled. */
+bool nc_cpu_callret_fault(NcCpu *cpu, uintptr_t fault_addr, void *ucontext);
+#endif /* __aarch64__ */
+
 /* Windows (cpu_x86.cpp): the front end's exception handler notes whether
  * the access was a write before it hands the CONTEXT to the core; whether a
  * host pc is in the translator's code; the one CPU. */

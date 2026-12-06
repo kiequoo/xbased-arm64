@@ -2695,6 +2695,7 @@ static void dispatch(const HleCmdHdr *h)
     }
 }
 
+#if defined(__x86_64__)
 #include <cpuid.h>
 #include <x86intrin.h>
 
@@ -2740,10 +2741,15 @@ static void x86_wait_line(const volatile uint32_t *p, uint32_t seen)
         }
     }
 }
+#endif /* __x86_64__ */
 
 void hle_wait_line(const volatile uint32_t *p, uint32_t seen)
 {
+#if defined(__x86_64__)
     x86_wait_line(p, seen);
+#else
+    (void)p; (void)seen;
+#endif
 }
 
 /* After draining: up to ~200 us waiting for the producer's next publish, in
@@ -2753,6 +2759,26 @@ void hle_wait_line(const volatile uint32_t *p, uint32_t seen)
  * never sleeps, so its commits never pay a futex wake. */
 static bool ring_wait_brief(HleRing *r, uint32_t seen)
 {
+#if defined(__aarch64__)
+    uint64_t f, t0, t;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0));
+    for (;;) {
+        uint32_t h;
+        __asm__ volatile("ldaxr %w0, [%1]" : "=r"(h) : "r"(&r->head) : "memory");
+        if (h != seen) {
+            return true;
+        }
+        if (hle_atomic_read(&g_pend.urgent)) {
+            return false;                       /* a guest waits: submit now */
+        }
+        __asm__ volatile("wfe" ::: "memory");
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+        if (t - t0 > f / 5000) {
+            return false;
+        }
+    }
+#elif defined(__x86_64__)
     /* x86: the same wait on the head's line, in AMD's MONITORX/MWAITX
      * (Zen) or Intel's UMONITOR/UMWAIT (WAITPKG), else PAUSE. Returning at
      * once, the render thread slept after every draw and each commit paid
@@ -2770,6 +2796,9 @@ static bool ring_wait_brief(HleRing *r, uint32_t seen)
             return false;
         }
     }
+#else
+    return false;
+#endif
 }
 
 /* What finished GPU work frees: destroyed surfaces, retired textures and

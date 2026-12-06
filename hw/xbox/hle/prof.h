@@ -26,14 +26,22 @@ extern bool g_hle_prof_on;
 extern uint64_t g_hle_prof_ns[HLE_PROF_N], g_hle_prof_cnt[HLE_PROF_N];
 extern double g_hle_prof_ns_per_tick;
 
-/* The ARM virtual counter: a register read. clock_gettime through the vDSO,
- * at ~1-2 million spans a second, cost the vCPU several percent and made a
- * capture slow the scene it measured. */
+/* The host's cycle counter: arm64's virtual counter (a register read), x86's
+ * RDTSC. clock_gettime through the vDSO, at ~1-2 million spans a second, cost
+ * the vCPU several percent and made a capture slow the scene it measured. */
 static inline int64_t hle_prof_now(void)
 {
+#if defined(__aarch64__)
+    uint64_t t;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+    return (int64_t)t;
+#elif defined(__x86_64__) || defined(_M_X64)
     unsigned lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return (int64_t)((uint64_t)hi << 32 | lo);
+#else
+    return 0;
+#endif
 }
 
 static inline int64_t hle_prof_begin(void)

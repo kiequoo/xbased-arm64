@@ -232,12 +232,7 @@ if(EXISTS "${NC_DEPS}/libchdr/CMakeLists.txt")
   endif()
 endif()
 
-# xboxrun (Linux only): the custom Vulkan driver shim ("vkdriver="); Windows
-# uses the xbased executable's own code for this.
-if(NC_LINUX_X64 OR NC_LINUX_ARM64)
-  add_executable(xboxrun EXCLUDE_FROM_ALL run/xboxrun.c run/capture.c)
-  target_link_libraries(xboxrun PRIVATE xbased_native xbased_hle z)
-endif()
+
 target_link_libraries(xbased_hle PUBLIC xbased_native)
 target_link_libraries(nc_slirp PRIVATE xbased_native)   # nc_log
 
@@ -281,7 +276,7 @@ if(WIN32)
     nc_win_compat(xbased)
   endif()
 elseif(NC_LINUX_X64 OR NC_LINUX_ARM64)
-  nc_linux_compat(xbased_native xbased_hle xbased_apu nc_glib nc_slirp xboxrun xbased)
+  nc_linux_compat(xbased_native xbased_hle xbased_apu nc_glib nc_slirp xbased)
 endif()
 
 # On arm64 the CPU backend is FEX, so xbased_native doesn't pull in Zydis the way
