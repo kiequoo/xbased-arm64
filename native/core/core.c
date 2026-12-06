@@ -477,6 +477,10 @@ static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
 
 /* bumped from the fault handlers of any thread (atomically), read by the stats */
 uint64_t g_nc_faults_dirty, g_nc_faults_mmio;
+#if defined(__aarch64__)
+/* FEX (arm64): unaligned atomic ops and call/ret shadow-stack overflows */
+uint64_t g_nc_faults_unaligned, g_nc_faults_callret;
+#endif
 
 static struct {
     uint32_t eip, n;
@@ -539,6 +543,25 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
         }
         return fault_report(c, pc, 0, "divide error");
     }
+#if defined(__aarch64__)
+    /* FEX: a locked x86 instruction at a misaligned address the arm64 host
+     * can't make atomic (SIGBUS, si_code BUS_ADRALN) — FEX's unaligned-access
+     * handler moves the faulting context's PC past it. */
+    if (sig == SIGBUS && nc_cpu_unaligned_fault(c->cpu, info->si_code, ucontext)) {
+        if (__atomic_fetch_add(&g_nc_faults_unaligned, 1, __ATOMIC_RELAXED) < 4) {
+            nc_log("xbased-native", "unaligned atomic at guest %08llx, eip %08x",
+                   (unsigned long long)nc_vm_guest_of(&c->vm, info->si_addr), nc_cpu_guest_eip_at(c->cpu, pc));
+        }
+        return true;
+    }
+    /* FEX: unbalanced guest CALL/RET tripped the call/ret shadow stack's
+     * guard pages (e.g. across guest thread switches) — FEX resets its
+     * pointer in the faulting context as the front end does. */
+    if (nc_cpu_callret_fault(c->cpu, (uintptr_t)info->si_addr, ucontext)) {
+        __atomic_fetch_add(&g_nc_faults_callret, 1, __ATOMIC_RELAXED);
+        return true;
+    }
+#endif
     {   /* NC_WATCHPA: a guest store to the watched RAM, with its EIP */
         const uint64_t gva = nc_vm_guest_of(&c->vm, info->si_addr);
         const uint32_t gpa = gva != UINT64_MAX ? nc_vm_phys(&c->vm, (uint32_t)gva) : UINT32_MAX;

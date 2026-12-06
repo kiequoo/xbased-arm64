@@ -66,6 +66,10 @@ bool nc_kern_state_save(NcBuf *b)
     nc_ke_state(&s.boot_ns, &s.time_offset, &s.guest_ns);
     /* RDTSC as the pause began: the time paused so far isn't the guest's */
     s.guest_cycles = nc_cpu_guest_cycles(k->cpu) - (nc_cpu_host_cycles() - nc_kernel_pause_cycles());
+#if defined(__aarch64__)
+    /* FEX: whether this run selected x87 single precision */
+    s.x87_single = nc_cpu_x87_single(k->cpu);
+#endif
     s.av_saved = nc_kernel_av_saved();
     s.isr_line = nc_intr_isr_line();
     nc_irq_state(&s.irq_enabled, &s.irq_lines);
@@ -111,6 +115,13 @@ bool nc_kern_state_load(NcRd *r, unsigned v)
     k->nstack_free = 0;                 /* the boot's slots given back, not the state's */
     nc_ke_state_set(s.boot_ns, s.time_offset, s.guest_ns);
     nc_cpu_guest_cycles_set(k->cpu, s.guest_cycles);
+#if defined(__aarch64__)
+    /* FEX: restore the x87 single-precision rounding mode that was set when
+     * the state was saved (titles that selected it keep the reduced x87). */
+    if (s.x87_single) {
+        nc_cpu_x87_single_restore(k->cpu);
+    }
+#endif
     nc_kernel_av_saved_set(s.av_saved);
     nc_intr_isr_line_set(s.isr_line);
     nc_irq_state_set(s.irq_enabled, s.irq_lines);
