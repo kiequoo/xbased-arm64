@@ -86,6 +86,10 @@ void nc_usb_hub_port_changed(NcUsbDev *hub, unsigned port);
  * and earpiece the system's (#254). */
 NcUsbDev *nc_comm_new(void);
 
+/* xmu.c: an Xbox memory unit (#533), USB mass storage, its files the
+ * kernel's (native/kernel/io.c). */
+NcUsbDev *nc_xmu_new(void);
+
 /* xid.c: an Xbox gamepad (Duke) for player 0-3, and its input. */
 NcUsbDev *nc_xid_gamepad_new(unsigned player);
 /* Every gamepad's next poll reports (a savestate's load: xid.c sends only changes) */

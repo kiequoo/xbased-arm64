@@ -23,8 +23,17 @@ enum {
     IM_PRESS,
     IM_INPUTS
 };
-/* (IM_HK_TURBO_TOGGLE: fast forward on until pressed again, #404) */
-enum { IM_HK_MENU, IM_HK_SAVE, IM_HK_LOAD, IM_HK_TURBO, IM_HK_TURBO_TOGGLE, IM_HK_PAUSE, IM_HK_SHOT, IM_HK_FULL, IM_HK_QUIT, IM_HOTKEYS };
+/* How a button reaches the game (#543): as it is; toggle, a press holding it
+ * down until the next press (a game that wants a crouch held); hold, a
+ * press and the release each tapping it (a game that toggles its sights:
+ * aimed while held). The buttons and the d-pad have one, IM_A..IM_DRIGHT. */
+enum { IM_MODE_NORMAL, IM_MODE_TOGGLE, IM_MODE_HOLD, IM_MODE_COUNT };
+#define IM_MODES (IM_DRIGHT + 1)
+
+/* (IM_HK_TURBO_TOGGLE: fast forward on until pressed again, #404; IM_HK_FPS:
+ * the frame rate's counter on or off, #468) */
+enum { IM_HK_MENU, IM_HK_SAVE, IM_HK_LOAD, IM_HK_TURBO, IM_HK_TURBO_TOGGLE, IM_HK_PAUSE, IM_HK_SHOT, IM_HK_FULL,
+       IM_HK_FPS, IM_HK_QUIT, IM_HOTKEYS };
 
 /* The Duke's state, as the core's NcPadState (usb.h) holds it. */
 typedef struct ImPad {
@@ -38,10 +47,18 @@ enum UiStr im_hotkey_label(int h);
 
 /* dashboard: names and edits */
 void im_binding_name(const Config *c, int player, int input, char *out, size_t n);
+/* The same apart: the key's name ("-" none) and the controller's element's
+ * ("-" none); and the element itself (0 none, 1 + button, 1000 + axis * 2 +
+ * negative), the Duke's picture's (dash_pad.c, #455) */
+void im_binding_parts(const Config *c, int player, int input, char *key, size_t kn, char *pad, size_t pn);
+int im_binding_pad(const Config *c, int player, int input);
 void im_bind_key(Config *c, int player, int input, SDL_Keycode k);
 void im_bind_button(Config *c, int player, int input, int button);
 void im_bind_axis(Config *c, int player, int input, int signed_axis);   /* (axis + 1) * sign */
 void im_unbind(Config *c, int player, int input);
+/* a button's mode (IM_MODE_*), and the next one in turn (delta +1 or -1) */
+int im_mode(const Config *c, int player, int input);
+void im_cycle_mode(Config *c, int player, int input, int delta);
 void im_clear_map(Config *c, int player);
 void im_copy_map(Config *to, const Config *from, int player);
 void im_device_name(const Config *c, int player, char *out, size_t n);
@@ -50,6 +67,9 @@ void im_hotkey_name(const Config *c, int h, char *out, size_t n);
 /* A shortcut's key with the modifiers held (SDL_KMOD_*: Ctrl, Alt and
  * Shift kept), as "Ctrl+Alt+Shift+F5"; a modifier alone isn't one. */
 void im_set_hotkey(Config *c, int h, SDL_Keycode k, SDL_Keymod mod);
+/* A shortcut's key taken off ("none", #468): the shortcut has none, the key
+ * goes to the game alone. The menu's can't be: false. */
+bool im_clear_hotkey(Config *c, int h);
 
 /* A shortcut's controller combination: none, the Guide button alone (a tap),
  * Guide with another button, the touchpad, Share (buttons the Xbox
@@ -83,38 +103,60 @@ typedef struct ImMap {
     SDL_Keycode hotkey[IM_HOTKEYS];
     uint8_t hk_mod[IM_HOTKEYS];     /* 1 Ctrl, 2 Alt, 4 Shift: held with the key */
     int hk_pad[IM_HOTKEYS];         /* IM_HKP_* */
-    float deadzone;
-    float stick_antidz;         /* stick.antidz: the least a stick out of its dead zone gives, 0..1 */
-    float stick_range;          /* stick.range: the output's scale, 1 = the stick's own */
-    bool stick_round;           /* stick.shape=round: the stick's circle kept, not the Duke's square */
+    /* each stick's own, [0] the left one and [1] the right one (im_stick_value) */
+    float deadzone[2];
+    float stick_antidz[2];      /* the least a stick out of its dead zone gives, 0..1 */
+    float stick_range[2];       /* the output's scale, 1 = the stick's own */
+    bool stick_round[2];        /* shape "round": the stick's circle kept, not the Duke's square */
     uint8_t linvert, rinvert;   /* stick.linvert, stick.rinvert: the axes turned over, 1 X, 2 Y */
     float trigger_dz;           /* trigger.deadzone: travel ignored at the start, 0..1 */
     float trigger_full;         /* trigger.full: the travel that is already a full press */
     float press_amount;         /* press.amount: the face buttons' pressure while IM_PRESS is held, 0..1 */
     bool rumble;
+    float rumble_gain;          /* rumble: its strength, 1 = the game's own (0..3, the game's over the global) */
+    uint8_t mode[4][IM_MODES];  /* each button's IM_MODE_* (mode.p1.a), with the mapping */
     bool dc_pause;          /* a player's controller gone mid-game: the menu (pad.dcpause, #400) */
+    bool bg_ignore;         /* the controllers not the game's while its window isn't in front (pad.bgignore, #592) */
     /* the mouse (#255): the stick it moves (mouse.stick: 0 none, 1 left, 2
      * right) and how fast (mouse.sens, 1 = 100%), the game's over the global */
     int mouse_stick;
     float mouse_sens;
 } ImMap;
 void im_resolve(ImMap *m, const Config *global, const Config *game);
+
+/* The sticks' settings, each stick its own (#404): stick.ldeadzone,
+ * stick.lantidz, stick.lrange and stick.lshape for the left one, the same
+ * with "r" for the right one. The keys of before, without a side
+ * (deadzone, stick.antidz, stick.range, stick.shape), set both sticks. */
+enum { IM_SK_DEADZONE, IM_SK_ANTIDZ, IM_SK_RANGE, IM_SK_SHAPE, IM_SK_COUNT };
+const char *im_stick_key(int stick, int what);
+/* A stick's setting as it applies: the game's own (its side's key, else the
+ * one for both sticks), else the global one the same way; NULL when none
+ * is set. game may be NULL. */
+const char *im_stick_value(const Config *game, const Config *global, int stick, int what);
+/* A file's keys for both sticks turned into each side's (a side already
+ * set keeps its value), so the two can be set apart; true when it changed. */
+bool im_stick_split(Config *c);
 /* A stick's position (x, y: -1..1, up positive) as the title gets it,
  * -1..1 on each axis: the dead zone, the shape and the range applied. */
 void im_stick(float x, float y, float deadzone, float antidz, float range, bool round, float *ox, float *oy);
 /* A trigger's travel (0..1) as the title gets it, 0..1: nothing up to the
  * dead zone, full from full on, in proportion between. */
 float im_trigger(float a, float deadzone, float full);
-/* Player p's state from its keyboard keys (keys: SDL_GetKeyboardState) and gamepad. */
-void im_read(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, ImPad *out);
 
 /* The mouse held by the game's window (win_main.c): its moves (pixels,
  * raw), and its buttons (SDL_BUTTON_MASK) as they are now; held false lets
- * them go (the stick back to the centre, the buttons up). im_read gives
+ * them go (the stick back to the centre, the buttons up). im_read_mouse gives
  * them to the player it's called with mouse true for: the moves since its
  * last read as a speed, the stick pushed in proportion. */
 void im_mouse_move(float dx, float dy);
 void im_mouse_buttons(uint32_t mask, bool held);
 void im_read_mouse(const ImMap *m, int p, const bool *keys, SDL_Gamepad *pad, bool mouse, ImPad *out);
+/* The buttons' modes (#543) on player p's read state, now_ms the time it was
+ * read: toggled buttons held down until pressed again, held ones tapped as
+ * they go down and as they come up. Called once a read, in order. */
+void im_apply_modes(const ImMap *m, int p, ImPad *io, uint64_t now_ms);
+/* a game's rumble (0..65535 each motor) at the strength set */
+uint16_t im_rumble(const ImMap *m, uint16_t v);
 
 #endif

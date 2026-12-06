@@ -21,4 +21,11 @@ void ptr_art(float scale, uint32_t *argb, int *size, int *hot);
  * window's display scale); shown or hidden as before. */
 void ptr_install(SDL_Window *win);
 
+#ifdef XBASED_UWP
+/* The pointer hidden (SDL_HideCursor). On the Xbox SDL3-uwp shows its arrow
+ * for that while no window has the mouse, so always there: the window's
+ * own pointer is taken off as well. */
+void ptr_hide(SDL_Window *win);
+#endif
+
 #endif

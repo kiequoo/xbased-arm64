@@ -1,6 +1,6 @@
 /*
- * xbased HLE GPU — render-target / depth surfaces (spec §5.5: HLE-owned
- * images; identity by front-end object id).
+ * xbased HLE GPU — render-target / depth surfaces (HLE-owned images;
+ * identity by front-end object id).
  */
 #include "hw/xbox/hle/base.h"
 
@@ -132,15 +132,6 @@ void hle_surf_rec_end(void)
     g_rec_open = false;
 }
 
-static bool attach_ok(VkFormat f, bool depth)
-{
-    VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(g_hvk.phys, f, &fp);
-    VkFormatFeatureFlags need = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
-                                      : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-    return (fp.optimalTilingFeatures & need) == need;
-}
-
 static VkFormat surf_format(uint32_t xfmt, VkImageAspectFlags *aspect, uint32_t *bytes)
 {
     *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -162,13 +153,13 @@ static VkFormat surf_format(uint32_t xfmt, VkImageAspectFlags *aspect, uint32_t 
     case HLE_XFMT_G8B8: case HLE_XFMT_LIN_G8B8: /* B in the low byte (R), G the high */
         *bytes = 2;
         return VK_FORMAT_R8G8_UNORM;
-    case HLE_XFMT_L16: case HLE_XFMT_LIN_L16:   /* a depth buffer's halves (zread) */
+    case HLE_XFMT_L16: case HLE_XFMT_LIN_L16:   /* a depth buffer's halves (zread): low byte R */
         *bytes = 2;
-        return attach_ok(VK_FORMAT_R16_UNORM, false) ? VK_FORMAT_R16_UNORM : VK_FORMAT_UNDEFINED;
+        return VK_FORMAT_R8G8_UNORM;
     case HLE_XFMT_D24S8: case HLE_XFMT_LIN_D24S8:
         *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         *bytes = 4;
-        /* D32S8 where D24S8 is no attachment (Xclipse) or can't be filtered (vkdev.c) */
+        /* D32S8 where D24S8 is no attachment (AMD) or can't be filtered (vkdev.c) */
         return g_hvk.caps.d24s8 ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
     case HLE_XFMT_F24S8: case HLE_XFMT_LIN_F24S8:
         *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -267,6 +258,8 @@ HleVkSurf *hle_surf_get(uint32_t id)
     return NULL;
 }
 
+static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale);
+
 HleVkSurf *hle_surf_define(const HleSurfDesc *d)
 {
     HleVkSurf *s = hle_surf_get(d->id);
@@ -289,6 +282,43 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
         s->destroy_after = HLE_SURF_PARKED;
         unhint(s);
     }
+    return surf_new(d, 0);
+}
+
+/* A depth buffer drawn with a view of a texture made at the render scale (a
+ * cube's face, a mipmapped texture's level) takes that view's scale. The view
+ * is at its texture's scale while a small depth buffer is at guest resolution
+ * (surf_scale), and a pass is only as large as the smaller of the two, so it
+ * covered a 1x corner of each face. Burnout Revenge draws its car's
+ * reflection cube each frame with a 128 x 128 depth buffer. At 6x only that
+ * corner of each 768 x 768 face took the race, and the car went on
+ * reflecting the garage the faces held from the car select screen, on any
+ * road (#388). The old image is parked as a redefinition's is. The new one
+ * starts empty, and its first pass reads it as cleared. */
+HleVkSurf *hle_surf_rescaled(HleVkSurf *s, uint32_t scale)
+{
+    if (!s || s->scale >= scale) {
+        return s;
+    }
+    const HleSurfDesc d = s->d;
+    HleVkSurf *n = surf_new(&d, scale);
+    if (!n) {
+        return s;
+    }
+    s->destroy_after = HLE_SURF_PARKED;
+    unhint(s);
+    static unsigned s_logged;
+    if (s_logged++ < 16) {
+        hle_log("xbased-hle-back", "surface %u: %ux%u fmt 0x%x at %ux, as the view it is drawn with (first 16 logged)",
+                d.id, d.w, d.h, d.xfmt, scale);
+    }
+    return n;
+}
+
+/* A new surface for d in a free slot, at scale (0: surf_scale's) */
+static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
+{
+    HleVkSurf *s;
     for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
         if (!g_surf[i].alive) {
             s = &g_surf[i];
@@ -298,7 +328,7 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
             hle_idhint_made(&g_surf_hint);      /* remembered misses may now hit */
             s->d = *d;
             s->fmt = surf_format(d->xfmt, &s->aspect, &s->texel_bytes);
-            s->scale = surf_scale(d, s->aspect);
+            s->scale = scale ? scale : surf_scale(d, s->aspect);
             s->w = d->w * s->scale;
             s->h = d->h * s->scale;
             s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -424,11 +454,12 @@ bool hle_surf_ensure(HleVkSurf *s)
         .format = s->fmt, .extent = { s->w, s->h, 1 }, .mipLevels = s->nlevels,
         .arrayLayers = s->nfaces, .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        /* input attachments: colour for fbfetch, depth for EQUAL passes
-         * (vk/draw.c hle_draw_zeq) */
+        /* colour targets as input attachments too, for fbfetch, and in
+         * feedback loops (their own draws sample them: vk/draw.c) */
         .usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                         : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
-                 (g_hvk.caps.fbfetch ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0) |
+                 (g_hvk.caps.fbfetch && !depth ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0) |
+                 (g_hvk.caps.fbloop && !depth ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0) |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_SAMPLED_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -779,6 +810,28 @@ void hle_surf_transition(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
          * stays, which made no barrier, and the two ran in either order
          * (the synchronization validation's write after write). */
         hle_img_barrier(cb, s->img, s->aspect, to, to);
+    } else if (to == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+        /* A pass whose draw samples the target it renders, after the last
+         * pass's draws and clears into it (in the layout all along, so only
+         * those wrote it): their writes seen by the stages' reads wherever
+         * they read (a barrier inside the pass orders a pixel's own only),
+         * the vertex work of the next pass not held back for them. */
+        VkImageMemoryBarrier2 b = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = to, .newLayout = to,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->img, .subresourceRange = { s->aspect, 0, 1, 0, 1 } };
+        VkDependencyInfo di = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b };
+        T.vkCmdPipelineBarrier2(cb, &di);
     }
 }
 
@@ -793,6 +846,11 @@ bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id)
                                rt->d.parent ? rt->d.face : 0));
     }
     return d != 0;
+}
+
+bool hle_surf_l16(const HleVkSurf *s)
+{
+    return s->d.xfmt == HLE_XFMT_L16 || s->d.xfmt == HLE_XFMT_LIN_L16;
 }
 
 bool hle_surf_x_alpha(const HleVkSurf *s)
@@ -821,9 +879,20 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube)
             .subresourceRange = { s->aspect & VK_IMAGE_ASPECT_COLOR_BIT ?
                                   VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
                                   0, n, 0, 1 } };
-        if (s->fmt == VK_FORMAT_R8_UNORM || s->fmt == VK_FORMAT_R16_UNORM) {    /* L8, L16: (l, l, l, 1) */
+        if (s->fmt == VK_FORMAT_R8_UNORM) {    /* L8: (l, l, l, 1) */
             vci.components = (VkComponentMapping){
                 VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_ONE };
+        } else if (hle_surf_l16(s)) {
+            /* L16 (the NV2A's Y16), as its textures (draw.c tex_format): its
+             * two bytes as green (the high one) and blue, red and alpha 1.
+             * Midtown Madness 3's night lights read their depth from a
+             * buffer's halves so, the high byte through green and the low
+             * through blue, weighted 1 and 1/256: read as (l, l, l) the lights
+             * sat at the wrong depth, a car's headlight pool off to its side
+             * (#561) */
+            vci.components = (VkComponentMapping){
+                VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
                 VK_COMPONENT_SWIZZLE_ONE };
         } else if (s->fmt == VK_FORMAT_R8G8_UNORM) {    /* G8B8: (b, g, b, g), its texture map */
             vci.components = (VkComponentMapping){
@@ -854,7 +923,8 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube)
  * Mercenaries copies its scene depth into a colour target and looks its sky
  * dome's fade up by that copy's bytes, sampled as A8B8G8R8 (DPNDNT_GB); read
  * in the target's own order, the lookup took the stencil byte for the
- * depth's and the sky stayed black. */
+ * depth's and the sky stayed black. An 8-bit target (B8) read as A8 gives its
+ * byte as alpha, white otherwise, and as AL8 in all four channels. */
 VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
 {
     static const uint8_t k_byte[4][4] = {       /* ord: the texture's channel -> byte */
@@ -862,8 +932,9 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     static const VkComponentSwizzle k_chan[4] = {   /* byte -> the image's channel */
         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
         VK_COMPONENT_SWIZZLE_A };
-    if (!ord || ord > HLE_DRAW_ORD_RGBA || s->d.parent || !s->img || s->fmt != VK_FORMAT_B8G8R8A8_UNORM ||
-        !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+    const bool b8 = s->fmt == VK_FORMAT_R8_UNORM;   /* an 8-bit target: A8's or AL8's channels */
+    if (!ord || ord > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
+        (s->fmt != VK_FORMAT_B8G8R8A8_UNORM && !b8) || !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         return VK_NULL_HANDLE;
     }
     const uint32_t n = MAX(MIN(MAX(s->rendered_levels, 1u), s->nlevels), 1u);
@@ -878,6 +949,9 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
         if (c[i] == VK_COMPONENT_SWIZZLE_A && hle_surf_x_alpha(s)) {
             c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* X8R8G8B8: alpha 1, as its own view */
         }
+        if (b8) {
+            c[i] = ord == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
+        }
     }
     VkImageViewCreateInfo vci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = s->img,
@@ -891,6 +965,12 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview_ord = ord;
     s->oview_levels = n;
     s->oview_gen = ++g_view_gen;
+    static unsigned s_b8;
+    if (b8 && s_b8 < 8) {
+        s_b8++;
+        hle_log("xbased-hle-back", "surface %u: %ux%u 8-bit target read as %s (first 8 logged)", s->id, s->d.w,
+                s->d.h, ord == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
+    }
     return s->oview;
 }
 

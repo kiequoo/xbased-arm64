@@ -1,6 +1,5 @@
 /*
- * xbased HLE GPU — back-end internals shared by the vk/ sources (CONFIG_VULKAN
- * only).
+ * xbased HLE GPU — back-end internals shared by the vk/ sources.
  */
 #ifndef HW_XBOX_HLE_VK_BACK_INT_H
 #define HW_XBOX_HLE_VK_BACK_INT_H
@@ -13,12 +12,8 @@
 int hle_tl_init(void (*on_complete)(uint64_t completed));
 VkSemaphore hle_tl_sem(void);
 void hle_tl_signaled(uint64_t value);
-/* Wait for a timeline semaphore's value: the driver's host wait, or with
- * no_sem_wait a poll of the counter in userspace (quirks.c). */
+/* Wait for a timeline semaphore's value (the driver's host wait). */
 VkResult hle_tl_sem_wait(VkSemaphore sem, uint64_t value, uint64_t timeout_ns);
-/* Before each submit: the GPU left idle a moment when the app asked
- * (hle_tl_gap, back.h). */
-void hle_tl_gap_serve(void);
 
 /* Resolution scale (the surface_scale setting, 1-4, read at DEVICE_CREATE):
  * every render target and depth surface is rendered at d.w * scale by
@@ -83,6 +78,9 @@ void hle_surf_written(HleVkSurf *s);
 
 HleVkSurf *hle_surf_get(uint32_t id);
 HleVkSurf *hle_surf_define(const HleSurfDesc *d);
+/* s again at scale when it is at a smaller one (a new image, the old parked);
+ * the surface to use from then on */
+HleVkSurf *hle_surf_rescaled(HleVkSurf *s, uint32_t scale);
 bool hle_surf_ensure(HleVkSurf *s);
 void hle_surf_destroy_after(uint32_t id, uint64_t value);
 void hle_surf_stamp_parked(uint64_t value);
@@ -102,6 +100,13 @@ void hle_surf_level_dst(VkCommandBuffer cb, HleVkSurf *s, uint32_t level);
  * pixels; false = not done (blit) */
 bool hle_gamma_pass(VkCommandBuffer cb, unsigned slot, const uint8_t ramp[3][256],
                     HleVkSurf *src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh);
+/* gamma.c: the video overlay (view ov, SHADER_READ_ONLY), its texels s
+ * (left, top, right, bottom) over display pixels d of dst (dw x dh, holding
+ * frame's top left sw x sh, SHADER_READ_ONLY before and after), only where
+ * frame's pixel is key within tol (HleCmdOverlay.ckey); false = not done */
+bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, uint32_t sw, uint32_t sh,
+                          VkImageView ov, const int32_t s[4], const int32_t d[4], const float key[3],
+                          const float tol[3], VkImage dst, uint32_t dw, uint32_t dh);
 /* zread.c: depth-stencil surface src into colour surface dst as its 32-bit
  * words (HleCmdZRead), outside a pass; slot: the frame's command buffer.
  * NULL = done, else why not. */
@@ -110,8 +115,11 @@ bool hle_gamma_pass(VkCommandBuffer cb, unsigned slot, const uint8_t ramp[3][256
 const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst);
 const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
                            const uint8_t map[4]);
-/* Depth buffer s's depth-aspect view (VK_NULL_HANDLE: none). */
-VkImageView hle_zread_depth_view(HleVkSurf *s);
+/* zread.c: colour surface src (SHADER_READ_ONLY after) at guest resolution
+ * into dst (a w x h view of format fmt, COLOR_ATTACHMENT_OPTIMAL), each texel
+ * the mean of src's scale x scale pixels for it; outside a pass. NULL = done. */
+const char *hle_box_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, VkImageView dst, VkFormat fmt,
+                         uint32_t w, uint32_t h);
 bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id);
 /* Readback of a scaled surface: subresource (level, layer) of owner o, in
  * layout, blitted down to w x h (guest size) into a scratch image left in
@@ -124,9 +132,13 @@ VkImage hle_surf_scratch(VkFormat fmt, uint32_t w, uint32_t h);
 void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube);
 
 /* An A8R8G8B8 / X8R8G8B8 target's texels as a 32-bit texture of another
- * byte order over its memory reads them (ord: HLE_DRAW_ORD_*): a view with
- * its channels reordered; VK_NULL_HANDLE when s is no such target. */
+ * byte order over its memory reads them (ord: HLE_DRAW_ORD_*), an 8-bit
+ * target's as A8 or AL8 do: a view with its channels reordered;
+ * VK_NULL_HANDLE when s is no such target. */
 VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord);
+/* s is L16 (a depth buffer's halves, zread): R8G8, the low byte red,
+ * sampled as the NV2A's Y16 (1, high, low, 1). */
+bool hle_surf_l16(const HleVkSurf *s);
 /* s's format has no alpha (X8R8G8B8, X1R5G5B5): sampled, its alpha is 1
  * whatever passes on it wrote there (its sampled views say so). */
 bool hle_surf_x_alpha(const HleVkSurf *s);
@@ -139,7 +151,7 @@ static inline bool hle_surf_out_bgra(VkFormat f)
     return f == VK_FORMAT_R8_UNORM || f == VK_FORMAT_R8G8_UNORM;
 }
 
-/* draw.c (P3) */
+/* draw.c */
 int hle_draw_init(void);
 /* Before the render thread starts (hle_back_start): the title's recorded
  * pipelines built (the "Build cached shaders before starting" setting). */
@@ -172,6 +184,7 @@ void hle_draw_ff_diag(void);
 /* Retired textures: destroyed once the timeline reaches their last use;
  * parked ones get the value of the submit that closes the recording. */
 void hle_draw_tex_reap(uint64_t completed);
+bool hle_draw_tex_due(void);    /* retired textures the last reap left (a few at a time) */
 void hle_draw_tex_stamp(uint64_t value);
 bool hle_draw_tex_needs_prep(const HleCmdDraw *c, uint32_t rt_id);
 /* Combiner stages of draw c that sample the colour target rt_id it renders
@@ -187,19 +200,16 @@ void hle_draw_rs_brief(uint32_t out[9]);
 bool hle_draw_snap_needed(const HleCmdDraw *c, uint32_t rt_id);
 void hle_draw_snap(VkCommandBuffer cb, HleVkSurf *rt);
 void hle_draw_snap_end(void);
-/* Draw c tests depth EQUAL without writing it: HLE_FB_ZEQ24 / ZEQ16
- * (shader/ff.h) by depth buffer ds_id's step, its fragments in front of the
- * stored depth discarded by reading it (set 2, binding 1); 0 = not. */
-unsigned hle_draw_zeq(const HleCmdDraw *c, uint32_t ds_id);
-/* The next draw runs without the driver's LRZ (vk/quirks.h HLE_QUIRK_LRZ_CLEAR). */
-bool hle_draw_lrz_off(void);
-/* What the next hle_draw_cmd_draw has bound of that (back.c): the bits, or 0. */
-extern unsigned g_hle_zeq;
-/* In the open pass: rt's view as input attachment 0 and depth view zv as the
- * depth one (set 2; either may be absent), after the earlier draws' writes
- * (the depth's: zbar). */
-void hle_draw_fb_bind(VkCommandBuffer cb, HleVkSurf *rt, HleVkSurf *ds, VkImageView zv,
-                      bool zbar);
+/* ... or, where the device has feedback loops, rt_id is a target of its own
+ * and no stage reads it as a smaller texture (hle_draw_loop_ok), the target
+ * itself in its feedback loop layout, in a pass opened after the earlier
+ * draws: hle_draw_loop_begin before the draw, hle_draw_loop_end after it. */
+bool hle_draw_loop_ok(const HleCmdDraw *c, uint32_t rt_id);
+void hle_draw_loop_begin(uint32_t rt_id);
+void hle_draw_loop_end(void);
+/* In the open pass: rt's view as input attachment 0 (set 2), after the
+ * earlier draws' writes. */
+void hle_draw_fb_bind(VkCommandBuffer cb, HleVkSurf *rt);
 extern bool g_hle_fbbar_off;            /* debug (debug.xbased.fbbar=0): no barrier */
 /* debug (debug.xbased.gpucut): 1 (frag) draws scissored to one pixel, 2 (draw)
  * the state recorded and no draw, 3 (pass) neither: the passes alone, 4 (tri)
@@ -222,7 +232,7 @@ void hle_draw_psframe_poll(uint64_t swap);
 void hle_draw_devcap_swap(uint64_t swap);
 #endif
 void hle_draw_cmd_vsh(const HleCmdVsh *c);
-void hle_draw_tex_prep(const HleCmdDraw *c, uint32_t rt_id, VkCommandBuffer cb);
+void hle_draw_tex_prep(const HleCmdDraw *c, uint32_t rt_id, VkCommandBuffer cb, unsigned slot);
 
 /* display.c (here, not display.h, so that header has no Vulkan types) */
 VkImage hle_disp_image(int slot);

@@ -18,10 +18,8 @@
 #include "hw/xbox/hle/vk/pipeasync.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
-#endif
 #ifdef __linux__
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -92,6 +90,9 @@ static struct {
     uint32_t inflight, ready;       /* atomics */
 
     char *path;                     /* the record, NULL: none */
+#ifdef XBASED_UWP
+    FILE *out;                      /* it, open for the session's appends */
+#endif
     Buf pending;                    /* records not written yet */
     Prog *progs;                    /* read, and recorded since */
     unsigned nprogs, progs_cap;
@@ -108,12 +109,10 @@ static int debug_switch(const char *env, const char *prop)
     if (e && *e) {
         return atoi(e) != 0;
     }
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-    char v[PROP_VALUE_MAX] = "";
+    char v[NC_PROP_VALUE_MAX] = "";
     if (hle_prop_get(prop, v) > 0 && (v[0] == '0' || v[0] == '1')) {
         return v[0] == '1';
     }
-#endif
     return -1;
 }
 
@@ -499,6 +498,12 @@ void hle_pipe_title(uint32_t title_id, uint32_t timedate)
     if (g_file_set_contents(tmp, (const gchar *)b.p, (gssize)b.n, NULL)) {
         rename(tmp, g_pa.path);
     }
+#ifdef XBASED_UWP
+    /* opened once for the appends (hle_pipe_flush): an open a second on the
+     * render thread cost it 0.3 s each on the Xbox's USB drive (its broker),
+     * GTA San Andreas' new areas down to 15 fps */
+    g_pa.out = fopen(g_pa.path, "ab");
+#endif
     hle_log("xbased-hle-pipe", "pipeline record %s: %s, %u pipelines, %u programs (%zu bytes)",
             g_pa.path, read ? "read" : "new", g_pa.nlist, g_pa.nprogs, b.n);
     g_free(b.p);
@@ -540,10 +545,21 @@ void hle_pipe_flush(bool now)
         return;                         /* a burst's records in one write */
     }
     last = t;
+#ifdef XBASED_UWP
+    FILE *f = g_pa.out ? g_pa.out : fopen(g_pa.path, "ab");
+    if (f) {
+        fwrite(g_pa.pending.p, 1, g_pa.pending.n, f);
+        if (f == g_pa.out) {
+            fflush(f);
+        } else {
+            fclose(f);
+        }
+#else
     FILE *f = fopen(g_pa.path, "ab");
     if (f) {
         fwrite(g_pa.pending.p, 1, g_pa.pending.n, f);
         fclose(f);
+#endif
     }
     g_pa.pending.n = 0;
 }
@@ -604,11 +620,5 @@ void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p))
             "(%u failed)", ok, g_pa.nlist, (g_get_monotonic_time() - t0) / 1000.0, nth, failed);
     hle_atomic_set(&g_pa.pb_total, 0);
     hle_atomic_set(&g_pa.pb_done, 0);
-}
-
-void hle_pipe_progress(uint32_t *done, uint32_t *total)
-{
-    *total = hle_atomic_read(&g_pa.pb_total);
-    *done = *total ? hle_atomic_read(&g_pa.pb_done) : 0;
 }
 

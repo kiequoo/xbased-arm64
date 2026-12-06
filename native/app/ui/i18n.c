@@ -5,6 +5,9 @@
 
 #include <SDL3/SDL.h>
 #include <string.h>
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 
 static const char *const k_str[S_COUNT][L_COUNT] = {
 #define X(id, ...) {__VA_ARGS__},
@@ -31,6 +34,17 @@ static int from_code(const char *code)
 void i18n_set(const char *code)
 {
     int l = code && strcmp(code, "auto") ? from_code(code) : -1;
+#ifdef XBASED_UWP
+    if (l < 0) {
+        /* the Xbox: the user's languages (SDL's locales there are the app's
+         * own, its manifest's English) */
+        char tags[8][16];
+        const int nt = uwp_user_languages(tags, 8);
+        for (int i = 0; i < nt && l < 0; i++) {
+            l = from_code(tags[i]);
+        }
+    }
+#endif
     if (l < 0) {
         int n = 0;
         SDL_Locale **loc = SDL_GetPreferredLocales(&n);

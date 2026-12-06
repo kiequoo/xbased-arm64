@@ -66,7 +66,11 @@ static char *tok(char **s, const char *delim)
 static void covers_dir(char *out, size_t n)
 {
     snprintf(out, n, "%scovers", cfg_data_dir());
+#ifdef XBASED_UWP
+    cfg_make_dir(out);
+#else
     SDL_CreateDirectory(out);
+#endif
 }
 
 static bool is_image_name(const char *name)
@@ -104,13 +108,15 @@ static void cover_path(const XdGame *g, char *out, size_t n)
 
 /* custom.txt: a line a game the user changed, its key, 1 if hidden (else
  * 0), its name ("" for the disc's), then 1 if a favorite, when it was last
- * played (a time_t) and how long it has been played in all (seconds; these
- * left out by older versions, which read the line's first fields only) */
+ * played (a time_t), how long it has been played in all (seconds) and its
+ * place in the user's own order (0 none; these left out by older versions,
+ * which read the line's first fields only) */
 typedef struct {
     char key[48];       /* user_key's */
     bool hidden, fav;
     char name[128];
     int64_t played, playtime;
+    int order;
 } Custom;
 
 static Custom *g_custom;
@@ -124,6 +130,52 @@ static void custom_path(char *out, size_t n)
     snprintf(out, n, "%s/custom.txt", d);
 }
 
+#ifdef XBASED_UWP
+/* The next line of a text read whole (its end made 0), NULL past the last */
+static char *next_line(char **s)
+{
+    char *l = *s;
+    if (!l || !*l) {
+        return NULL;
+    }
+    char *nl = strchr(l, '\n');
+    *s = nl ? nl + 1 : NULL;
+    if (nl) {
+        *nl = 0;
+    }
+    l[strcspn(l, "\r")] = 0;
+    return l;
+}
+
+/* custom.txt read, no lock held (a file on the Xbox's USB drive takes a
+ * quarter second to open: not with the screen waiting for L.mu) */
+typedef struct {
+    Custom *v;
+    int n;
+    bool broken;
+} CustomRead;
+
+static CustomRead custom_read(void)
+{
+    CustomRead r = {calloc(MAX_GAMES, sizeof(Custom)), 0, false};
+    char p[1200];
+    custom_path(p, sizeof(p));
+    char *text = SDL_LoadFile(p, NULL);
+    if (!text || !r.v) {
+        /* there but not readable (in use, say): left alone, not written over */
+        r.broken = !r.v || (!text && SDL_GetPathInfo(p, NULL));
+        SDL_free(text);
+        return r;
+    }
+    char *s = text;
+    for (char *line; r.n < MAX_GAMES && (line = next_line(&s));) {
+        char *f = line, *key = tok(&f, "\t"), *hid = tok(&f, "\t"), *name = tok(&f, "\t");
+        char *fav = tok(&f, "\t"), *played = tok(&f, "\t"), *playtime = tok(&f, "\t"), *order = tok(&f, "\t");
+        if (!key || !*key || !hid) {
+            continue;
+        }
+        Custom *c = &r.v[r.n++];
+#else
 /* L.mu held */
 static void custom_load(void)
 {
@@ -147,22 +199,145 @@ static void custom_load(void)
     while (g_ncustom < MAX_GAMES && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
         char *s = line, *key = tok(&s, "\t"), *hid = tok(&s, "\t"), *name = tok(&s, "\t");
-        char *fav = tok(&s, "\t"), *played = tok(&s, "\t"), *playtime = tok(&s, "\t");
+        char *fav = tok(&s, "\t"), *played = tok(&s, "\t"), *playtime = tok(&s, "\t"), *order = tok(&s, "\t");
         if (!key || !*key || !hid) {
             continue;
         }
         Custom *c = &g_custom[g_ncustom++];
+#endif
         snprintf(c->key, sizeof(c->key), "%s", key);
         c->hidden = *hid == '1';
         snprintf(c->name, sizeof(c->name), "%s", name ? name : "");
         c->fav = fav && *fav == '1';
         c->played = played ? strtoll(played, NULL, 10) : 0;
         c->playtime = playtime ? strtoll(playtime, NULL, 10) : 0;
+        c->order = order ? atoi(order) : 0;
     }
+#ifdef XBASED_UWP
+    SDL_free(text);
+    return r;
+}
+
+/* L.mu held: r (custom_read's) the user's, if they weren't yet */
+static void custom_take(CustomRead *r)
+{
+    if (!g_custom_loaded) {
+        g_custom_loaded = true;
+        g_custom = r->v;
+        g_ncustom = r->n;
+        g_custom_broken = r->broken;
+        r->v = NULL;
+    }
+    free(r->v);
+    r->v = NULL;
+}
+
+/* L.mu held */
+static void custom_load(void)
+{
+    if (!g_custom_loaded) {
+        CustomRead r = custom_read();
+        custom_take(&r);
+    }
+}
+
+static Custom *custom_of(const char *key, bool want);
+
+/* custom.txt as text whole, then in the old one's place: a crash halfway
+ * keeps the old */
+static void custom_write(const char *t, size_t n)
+{
+    char p[1200], tmp[1210];
+    custom_path(p, sizeof(p));
+    snprintf(tmp, sizeof(tmp), "%s.new", p);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        return;
+    }
+    const bool put = fwrite(t, 1, n, f) == n;
+    if (fclose(f) == 0 && put) {
+        remove(p);
+        rename(tmp, p);
+    } else {
+        remove(tmp);
+    }
+}
+
+#ifdef XBASED_UWP
+/* The Xbox: custom.txt written on a thread of its own (a file on the USB
+ * drive is the broker's quarter second a step and a save is four: the
+ * dashboard stood still 1.4 s as it counted a game's time played, the
+ * library's lock held). The newest text alone is written; lib_save_wait
+ * waits for it before the app ends or restarts. */
+static struct {
+    SDL_Mutex *mu;
+    SDL_Condition *cv;
+    SDL_Thread *th;
+    char *text;         /* the newest, not written yet (NULL none) */
+    size_t len;
+    bool busy;          /* one being written */
+} CW;
+
+static int SDLCALL custom_writer(void *arg)
+{
+    (void)arg;
+    SDL_LockMutex(CW.mu);
+    for (;;) {
+        while (!CW.text) {
+            SDL_WaitCondition(CW.cv, CW.mu);
+        }
+        char *t = CW.text;
+        const size_t n = CW.len;
+        CW.text = NULL;
+        CW.busy = true;
+        SDL_UnlockMutex(CW.mu);
+        custom_write(t, n);
+        free(t);
+        SDL_LockMutex(CW.mu);
+        CW.busy = false;
+        SDL_BroadcastCondition(CW.cv);
+    }
+    return 0;
+}
+
+/* L.mu held: t (allocated, taken) to the writer; false if it has none */
+static bool custom_behind(char *t, size_t n)
+{
+    if (!CW.th) {
+        CW.mu = CW.mu ? CW.mu : SDL_CreateMutex();
+        CW.cv = CW.cv ? CW.cv : SDL_CreateCondition();
+        CW.th = CW.mu && CW.cv ? SDL_CreateThread(custom_writer, "lib.custom", NULL) : NULL;
+    }
+    if (!CW.th) {
+        return false;
+    }
+    SDL_LockMutex(CW.mu);
+    free(CW.text);          /* (an older one not written yet: this one has it all) */
+    CW.text = t;
+    CW.len = n;
+    SDL_SignalCondition(CW.cv);
+    SDL_UnlockMutex(CW.mu);
+    return true;
+}
+
+void lib_save_wait(void)
+{
+    if (!CW.th) {
+        return;
+    }
+    SDL_LockMutex(CW.mu);
+    while (CW.text || CW.busy) {
+        SDL_WaitCondition(CW.cv, CW.mu);
+    }
+    SDL_UnlockMutex(CW.mu);
+}
+#endif
+#else
     fclose(f);
 }
 
 static Custom *custom_of(const char *key, bool want);
+#endif
 
 /* L.mu held */
 static void custom_save(void)
@@ -170,11 +345,17 @@ static void custom_save(void)
     if (g_custom_broken) {
         return;
     }
+#ifdef XBASED_UWP
+    size_t cap = 4096, n = 0;
+    char *t = malloc(cap);
+    if (!t) {
+#else
     char p[1200], tmp[1210];
     custom_path(p, sizeof(p));
     snprintf(tmp, sizeof(tmp), "%s.new", p);
     FILE *f = fopen(tmp, "wb");
     if (!f) {
+#endif
         return;
     }
     for (int i = 0; i < g_ncustom; i++) {
@@ -186,9 +367,39 @@ static void custom_save(void)
             *hash = 0;
         }
         /* a game's own line kept while an id line it overrides is there */
-        if (c->hidden || c->name[0] || c->fav || c->played || c->playtime || (hash && custom_of(base, false))) {
-            fprintf(f, "%s\t%d\t%s\t%d\t%lld\t%lld\n", c->key, c->hidden ? 1 : 0, c->name, c->fav ? 1 : 0,
-                    (long long)c->played, (long long)c->playtime);
+        if (c->hidden || c->name[0] || c->fav || c->played || c->playtime || c->order ||
+            (hash && custom_of(base, false))) {
+#ifdef XBASED_UWP
+            char line[400];
+            const int l = snprintf(line, sizeof(line), "%s\t%d\t%s\t%d\t%lld\t%lld\t%d\n", c->key,
+                                   c->hidden ? 1 : 0, c->name, c->fav ? 1 : 0, (long long)c->played,
+                                   (long long)c->playtime, c->order);
+            if (l <= 0 || (size_t)l >= sizeof(line)) {
+                continue;
+            }
+            if (n + (size_t)l > cap) {
+                char *m = realloc(t, cap * 2 + (size_t)l);
+                if (!m) {
+                    free(t);
+                    return;
+                }
+                t = m;
+                cap = cap * 2 + (size_t)l;
+            }
+            memcpy(t + n, line, (size_t)l);
+            n += (size_t)l;
+        }
+    }
+#ifdef XBASED_UWP
+    if (custom_behind(t, n)) {
+        return;
+    }
+#endif
+    custom_write(t, n);
+    free(t);
+#else
+            fprintf(f, "%s\t%d\t%s\t%d\t%lld\t%lld\t%d\n", c->key, c->hidden ? 1 : 0, c->name, c->fav ? 1 : 0,
+                    (long long)c->played, (long long)c->playtime, c->order);
         }
     }
     /* whole, then in the old one's place: a crash halfway keeps the old */
@@ -198,6 +409,7 @@ static void custom_save(void)
     } else {
         remove(tmp);
     }
+#endif
 }
 
 /* L.mu held: the user's for key (made if want) */
@@ -267,6 +479,7 @@ static Custom *custom_get(const LibGame *g, bool want)
         c->fav = from.fav;
         c->played = from.played;
         c->playtime = from.playtime;
+        c->order = from.order;
         snprintf(c->name, sizeof(c->name), "%s", from.name);
     }
     return c;
@@ -280,6 +493,7 @@ static void custom_apply(LibGame *g)
     g->fav = c && c->fav;
     g->played = c ? c->played : 0;
     g->playtime = c ? c->playtime : 0;
+    g->order = c ? c->order : 0;
     if (c && c->name[0]) {
         if (!g->orig[0]) {
             snprintf(g->orig, sizeof(g->orig), "%s", g->g.title);
@@ -487,6 +701,16 @@ static int under(const ScanArgs *a, const char *path)
     return -1;
 }
 
+#ifdef XBASED_UWP
+/* L.mu held: the last run's games, those in a's folders (there: which of
+ * them are, looked at before; text: the cache read whole, NULL none) */
+static void cache_load(const ScanArgs *a, const bool *there, char *text)
+{
+    if (!text) {
+        return;
+    }
+    for (char *line, *rest = text; L.n < MAX_GAMES && (line = next_line(&rest));) {
+#else
 /* L.mu held: the last run's games, those in a's folders (there: which of
  * them are, looked at before) */
 static void cache_load(const ScanArgs *a, const bool *there)
@@ -499,6 +723,7 @@ static void cache_load(const ScanArgs *a, const bool *there)
     }
     char line[1600];
     while (L.n < MAX_GAMES && fgets(line, sizeof(line), f)) {
+#endif
         char *fld[9];
         int k = 0;
         for (char *s = line, *t; k < 9 && (t = tok(&s, "\t")); k++) {
@@ -537,7 +762,9 @@ static void cache_load(const ScanArgs *a, const bool *there)
         custom_apply(e);
         insert(e);
     }
+#ifndef XBASED_UWP
     fclose(f);
+#endif
     dedupe_all();
 }
 
@@ -724,18 +951,43 @@ static void scan_dir(const char *dir, int depth)
 static int scan_thread(void *arg)
 {
     ScanArgs *a = arg;
+#ifdef XBASED_UWP
+    for (;;) {
+        bool there[48];
+        char *cache = NULL;
+        CustomRead custom = {0};
+        if (!L.loaded) {
+            for (int i = 0; i < a->n; i++) {
+                there[i] = SDL_GetPathInfo(a->dirs[i], NULL);
+            }
+            /* the files read before L.mu is taken: the screen doesn't wait on them */
+            char p[1200];
+            cache_file(p, sizeof(p));
+            cache = SDL_LoadFile(p, NULL);
+            custom = custom_read();
+#else
     for (;;) {
         bool there[48];
         for (int i = 0; i < a->n && !L.loaded; i++) {
             there[i] = SDL_GetPathInfo(a->dirs[i], NULL);
+#endif
         }
         SDL_LockMutex(L.mu);
         L.pass++;
         if (!L.loaded) {
             L.loaded = true;
+#ifdef XBASED_UWP
+            custom_take(&custom);
+            cache_load(a, there, cache);    /* the library at once, as the last run left it */
+        }
+        SDL_UnlockMutex(L.mu);
+        SDL_free(cache);
+        free(custom.v);
+#else
             cache_load(a, there);   /* the library at once, as the last run left it */
         }
         SDL_UnlockMutex(L.mu);
+#endif
         for (int i = 0; i < a->n && !scan_stopped(); i++) {
             SDL_PathInfo pi;
             if (SDL_GetPathInfo(a->dirs[i], &pi) &&
@@ -917,6 +1169,174 @@ UiTex *lib_load_png(const char *path)
     return t;
 }
 
+#ifdef XBASED_UWP
+/* ------------------------------------------------------------ pictures
+ * The games' icons and covers read and decoded on a thread of their own,
+ * the textures made on the UI's (lib_poll): on the Xbox a file on the USB
+ * drive is the broker's quarter second to open, and a screen of covers read
+ * on the UI's thread stood the menu still. The newest asked are read first
+ * (those on the screen now, scrolled to). */
+typedef struct PicJob {
+    LibGame *g;
+    bool cover;
+    unsigned asked;         /* g->pic_asked[cover] then */
+    char path[1200];
+    uint8_t *px;
+    int w, h;
+} PicJob;
+
+#define PIC_MAX 256
+static struct {
+    SDL_Mutex *mu;
+    SDL_Condition *cv;
+    SDL_Thread *th;
+    PicJob *want[PIC_MAX];  /* asked, the newest last */
+    PicJob *done[PIC_MAX];  /* read, for lib_poll */
+    int nwant, ndone, out;  /* out: asked and not yet taken by lib_poll */
+    bool stop;
+} PIC;
+
+static int pic_thread(void *arg)
+{
+    (void)arg;
+    SDL_LockMutex(PIC.mu);
+    for (;;) {
+        while (!PIC.stop && !PIC.nwant) {
+            SDL_WaitCondition(PIC.cv, PIC.mu);
+        }
+        if (PIC.stop) {
+            break;
+        }
+        PicJob *j = PIC.want[--PIC.nwant];
+        SDL_UnlockMutex(PIC.mu);
+        int c;
+        j->px = stbi_load(j->path, &j->w, &j->h, &c, 4);
+        SDL_LockMutex(PIC.mu);
+        PIC.done[PIC.ndone++] = j;  /* (out <= PIC_MAX: room) */
+    }
+    SDL_UnlockMutex(PIC.mu);
+    return 0;
+}
+
+/* The UI's thread: g's picture asked for; false if not (too many waiting:
+ * asked again on a later frame) */
+static bool pic_ask(LibGame *g, bool cover)
+{
+    if (!PIC.mu) {
+        PIC.mu = SDL_CreateMutex();
+        PIC.cv = SDL_CreateCondition();
+        if (!PIC.mu || !PIC.cv) {
+            return false;
+        }
+    }
+    PicJob *j = calloc(1, sizeof(*j));
+    if (!j) {
+        return false;
+    }
+    j->g = g;
+    j->cover = cover;
+    j->asked = ++g->pic_asked[cover];
+    if (cover) {
+        cover_path(&g->g, j->path, sizeof(j->path));
+    } else {
+        icon_path(&g->g, j->path, sizeof(j->path));
+    }
+    SDL_LockMutex(PIC.mu);
+    if (PIC.out >= PIC_MAX && PIC.nwant) {
+        /* the oldest asked, scrolled away by now: asked again when it's back */
+        PicJob *old = PIC.want[0];
+        memmove(PIC.want, PIC.want + 1, (size_t)--PIC.nwant * sizeof(PIC.want[0]));
+        PIC.out--;
+        if (old->cover) {
+            old->g->cover_tried = false;
+        } else {
+            old->g->icon_tried = false;
+        }
+        free(old);
+    }
+    if (PIC.out >= PIC_MAX) {
+        SDL_UnlockMutex(PIC.mu);
+        free(j);
+        return false;
+    }
+    PIC.want[PIC.nwant++] = j;
+    PIC.out++;
+    if (!PIC.th) {
+        PIC.stop = false;
+        PIC.th = SDL_CreateThread(pic_thread, "lib-pictures", NULL);
+    }
+    SDL_SignalCondition(PIC.cv);
+    SDL_UnlockMutex(PIC.mu);
+    return true;
+}
+
+/* The UI's thread: the pictures read made textures, a few a frame */
+static void pic_poll(void)
+{
+    if (!PIC.mu) {
+        return;
+    }
+    PicJob *got[8];
+    int n = 0;
+    SDL_LockMutex(PIC.mu);
+    while (PIC.ndone && n < 8) {
+        got[n++] = PIC.done[--PIC.ndone];
+        PIC.out--;
+    }
+    SDL_UnlockMutex(PIC.mu);
+    for (int i = 0; i < n; i++) {
+        PicJob *j = got[i];
+        LibGame *g = j->g;
+        UiTex *t = j->px ? ui_texture_rgba(j->px, j->w, j->h) : NULL;
+        if (j->asked != g->pic_asked[j->cover]) {
+            /* asked again since (a new cover): that read's */
+        } else if (j->cover) {
+            if (g->cover_tried && !g->cover_tex) {
+                g->cover_tex = t;
+                t = NULL;
+            }
+        } else if (g->icon_tried && !g->icon_tex) {
+            g->icon_tex = t;
+            t = NULL;
+        }
+        if (t) {
+            ui_texture_free(t);
+        }
+        stbi_image_free(j->px);
+        free(j);
+    }
+}
+
+static void pic_shutdown(void)
+{
+    if (!PIC.mu) {
+        return;
+    }
+    SDL_LockMutex(PIC.mu);
+    PIC.stop = true;
+    SDL_SignalCondition(PIC.cv);
+    SDL_UnlockMutex(PIC.mu);
+    if (PIC.th) {
+        SDL_WaitThread(PIC.th, NULL);
+        PIC.th = NULL;
+    }
+    for (int i = 0; i < PIC.nwant; i++) {
+        free(PIC.want[i]);
+    }
+    for (int i = 0; i < PIC.ndone; i++) {
+        stbi_image_free(PIC.done[i]->px);
+        free(PIC.done[i]);
+    }
+    PIC.nwant = PIC.ndone = PIC.out = 0;
+}
+
+UiTex *lib_icon(LibGame *g)
+{
+    if (!g->icon_tex && !g->icon_tried) {
+        g->icon_tried = pic_ask(g, false);
+    }
+    return g->icon_tex;
+#else
 UiTex *lib_icon(LibGame *g)
 {
     if (!g->icon_tex) {
@@ -928,15 +1348,20 @@ UiTex *lib_icon(LibGame *g)
         }
     }
     return g->icon_tex == (UiTex *)1 ? NULL : g->icon_tex;
+#endif
 }
 
 UiTex *lib_cover(LibGame *g)
 {
     if (!g->cover_tex && !g->cover_tried) {
+#ifdef XBASED_UWP
+        g->cover_tried = pic_ask(g, true);
+#else
         char p[1200];
         cover_path(&g->g, p, sizeof(p));
         g->cover_tex = lib_load_png(p);
         g->cover_tried = true;
+#endif
     }
     return g->cover_tex;
 }
@@ -1015,6 +1440,67 @@ void lib_set_favorite(LibGame *g, bool fav)
         custom_save();
         custom_sync(g);
     }
+    SDL_UnlockMutex(L.mu);
+}
+
+typedef struct {
+    LibGame *g;
+    int at;     /* its place in L.games (by title) */
+} OrderItem;
+
+static int cmp_order(const void *a, const void *b)
+{
+    const OrderItem *x = a, *y = b;
+    const unsigned ox = (unsigned)x->g->order - 1, oy = (unsigned)y->g->order - 1;   /* (0: after all) */
+    if (ox != oy) {
+        return ox < oy ? -1 : 1;
+    }
+    return x->at - y->at;
+}
+
+void lib_order_move(LibGame *g, LibGame *before)
+{
+    if (!L.mu || !g) {
+        return;
+    }
+    SDL_LockMutex(L.mu);
+    OrderItem *v = malloc(((size_t)L.n + 1) * sizeof(*v));
+    if (!v) {
+        SDL_UnlockMutex(L.mu);
+        return;
+    }
+    /* every game once (hidden ones too, in their places), g taken out */
+    int n = 0;
+    for (int i = 0; i < L.n; i++) {
+        LibGame *e = L.games[i];
+        if (!e->gone && !e->dup && e != g) {
+            v[n++] = (OrderItem){e, i};
+        }
+    }
+    qsort(v, (size_t)n, sizeof(*v), cmp_order);
+    int at = n;
+    for (int i = 0; before && i < n; i++) {
+        if (v[i].g == before) {
+            at = i;
+            break;
+        }
+    }
+    memmove(v + at + 1, v + at, (size_t)(n - at) * sizeof(*v));
+    v[at] = (OrderItem){g, 0};
+    n++;
+    for (int i = 0; i < n; i++) {
+        Custom *c = custom_get(v[i].g, true);
+        if (c) {
+            c->order = i + 1;
+        }
+    }
+    free(v);
+    /* each entry its game's place (a second copy of it the same) */
+    for (int i = 0; i < L.n; i++) {
+        const Custom *c = custom_get(L.games[i], false);
+        L.games[i]->order = c ? c->order : 0;
+    }
+    custom_save();
     SDL_UnlockMutex(L.mu);
 }
 
@@ -1132,6 +1618,13 @@ bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in
 
 /* ------------------------------------------------------------ box art */
 
+#ifdef XBASED_UWP
+static bool download(const char *url, const char *to)
+{
+    char tmp[1200];
+    snprintf(tmp, sizeof(tmp), "%s.part", to);
+    if (!cfg_fetch(url, tmp, 60, NULL)) {
+#else
 static bool run(const char *const *args)
 {
     return cfg_run(args);
@@ -1143,6 +1636,7 @@ static bool download(const char *url, const char *to)
     snprintf(tmp, sizeof(tmp), "%s.part", to);
     const char *args[] = {"curl", "-sfL", "--max-time", "60", "-A", "xbased", "-o", tmp, url, NULL};
     if (!run(args)) {
+#endif
         remove(tmp);
         return false;
     }
@@ -1611,7 +2105,20 @@ static int fetch_thread(void *arg)
         }
         LibGame *g = L.queue[--L.nq];
         const int left = L.nq;
+#ifdef XBASED_UWP
+        const bool if_none = g->fetch_if_none;
+        g->fetch_if_none = false;
         SDL_UnlockMutex(L.mu);
+        if (if_none) {
+            char have[1200];
+            cover_path(&g->g, have, sizeof(have));
+            if (SDL_GetPathInfo(have, NULL)) {
+                continue;   /* it has one */
+            }
+        }
+#else
+        SDL_UnlockMutex(L.mu);
+#endif
         snprintf(L.status, sizeof(L.status), "%s (%d)", g->g.title, left + 1);
         SDL_LockMutex(L.names_mu);
         const bool have = names_load();
@@ -1662,6 +2169,9 @@ void lib_fetch_cover(LibGame *g)
     SDL_LockMutex(L.mu);
     g_asked.g = g;
     g_asked.end = 0;
+#ifdef XBASED_UWP
+    g->fetch_if_none = false;   /* asked for: fetched */
+#endif
     for (int i = 0; i < L.n; i++) {
         if (L.games[i] == g && L.nq < MAX_GAMES) {
             L.queue[L.nq++] = g;
@@ -1802,7 +2312,11 @@ static void preview_path(const char *name, char *out, size_t n)
         h = (h ^ (uint8_t)*c) * 1099511628211ull;
     }
     snprintf(out, n, "%s/preview", d);
+#ifdef XBASED_UWP
+    cfg_make_dir(out);
+#else
     SDL_CreateDirectory(out);
+#endif
     snprintf(out, n, "%s/preview/%016llx.png", d, (unsigned long long)h);
 }
 
@@ -1898,8 +2412,32 @@ bool lib_set_cover_name(LibGame *g, const char *name)
     return SDL_GetPathInfo(p, &pi) && pi.size > 0 && lib_set_cover_file(g, p);
 }
 
+bool lib_has_key(const char *key)
+{
+    if (!L.mu) {
+        return false;
+    }
+    bool have = false;
+    SDL_LockMutex(L.mu);
+    for (int i = 0; i < L.n && !have; i++) {
+        have = !L.games[i]->gone && !SDL_strcasecmp(L.games[i]->g.key, key);
+    }
+    SDL_UnlockMutex(L.mu);
+    return have;
+}
+
 void lib_fetch_all_covers(void)
 {
+#ifdef XBASED_UWP
+    /* those with a cover already left out by the fetching thread: a look at
+     * a file is the broker's quarter second on the Xbox, not for this one */
+    SDL_LockMutex(L.mu);
+    for (int i = L.n - 1; i >= 0; i--) {
+        LibGame *g = L.games[i];
+        if (!g->gone && !g->dup && !g->fetch_tried && L.nq < MAX_GAMES) {
+            g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
+            g->fetch_if_none = true;
+#else
     SDL_LockMutex(L.mu);
     for (int i = L.n - 1; i >= 0; i--) {
         char p[1200];
@@ -1907,6 +2445,7 @@ void lib_fetch_all_covers(void)
         LibGame *g = L.games[i];
         if (!g->gone && !g->dup && !g->fetch_tried && !SDL_GetPathInfo(p, NULL) && L.nq < MAX_GAMES) {
             g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
+#endif
             L.queue[L.nq++] = g;
         }
     }
@@ -1922,6 +2461,9 @@ const char *lib_fetch_status(void)
 void lib_poll(void)
 {
     /* covers fetched: their textures reload (cover_tried cleared) */
+#ifdef XBASED_UWP
+    pic_poll();
+#endif
     if (!L.mu) {
         return;
     }
@@ -1945,9 +2487,16 @@ void lib_shutdown(void)
     if (L.fetch) {
         SDL_WaitThread(L.fetch, NULL);
     }
+#ifdef XBASED_UWP
+    pic_shutdown();
+    for (int i = 0; i < L.n; i++) {
+        LibGame *g = L.games[i];
+        if (g->icon_tex) {
+#else
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
         if (g->icon_tex && g->icon_tex != (UiTex *)1) {
+#endif
             ui_texture_free(g->icon_tex);
         }
         if (g->cover_tex) {

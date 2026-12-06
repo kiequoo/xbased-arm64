@@ -36,7 +36,7 @@ static void dump(const char *name)
 static void test_program(void)
 {
     HleVshKey k = { .in_mask = (1u << 0) | (1u << 3) | (1u << 4) };
-    size_t n = hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, sizeof(buf));
+    size_t n = hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf));
     HT_CHECK(n > 0 && n == strlen(buf));
     dump("vsh_program");
     HT_CHECK(strstr(buf, "layout(location = 0) in vec4 v0_in;") != NULL);
@@ -58,17 +58,45 @@ static void test_program(void)
     HT_CHECK(strstr(buf, "oD1.xyzw = ") != NULL);
     HT_CHECK(strstr(buf, "(mulz(oPos.xyzw, R1.xxxx) + c[59].xyzw)") != NULL);
     HT_CHECK(strstr(buf, "gl_Position") != NULL);
-    HT_CHECK(strstr(buf, "flat out") == NULL);
+    HT_CHECK(strstr(buf, "flat out vec4 vDiffuse") == NULL);
+    HT_CHECK(strstr(buf, "layout(location = 22) noperspective out vec4 vSnap;") != NULL);   /* the 2D places (ff.h) */
     k.flat = 1;
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     HT_CHECK(strstr(buf, "layout(location = 0) flat out vec4 vDiffuse;") != NULL);
+}
+
+/* what a program reads of the constant block (pb/pbdraw.c copies only that) */
+static void test_uses(void)
+{
+    HleVshUse u;
+    /* the whole program: c[0], c[58], c[59], c[100] named, c[A0+121] through A0; v0, v3, v4 read */
+    HT_CHECK(hle_vsh_uses(&k_prog[0][0], NSLOTS, &u));
+    HT_CHECK(u.lo == 0 && u.hi == 100);
+    HT_CHECK(u.rel);
+    HT_CHECK(u.inputs == ((1u << 0) | (1u << 3) | (1u << 4)));
+    /* without the ARL and its relative read: the named ones only */
+    uint32_t p[NSLOTS][4];
+    unsigned n = 0;
+    for (unsigned i = 0; i < NSLOTS; i++) {
+        if (i != 4 && i != 5) {
+            memcpy(p[n++], k_prog[i], sizeof(p[0]));
+        }
+    }
+    HT_CHECK(hle_vsh_uses(&p[0][0], n, &u));
+    HT_CHECK(u.lo == 0 && u.hi == 100 && !u.rel);
+    /* MOV oD0, v3 + RCP R1.w, R1.w: no constant (an empty range), v3 */
+    HT_CHECK(hle_vsh_uses(&k_prog[0][0], 1, &u));
+    HT_CHECK(u.lo > u.hi && !u.rel && u.inputs == (1u << 3));
+    /* DP4 oPos.z, v0, c[100] then MUL oPos.xyz, R12.xyz, c[58].xyz: 58 to 100 */
+    HT_CHECK(hle_vsh_uses(&k_prog[1][0], 2, &u));
+    HT_CHECK(u.lo == 58 && u.hi == 100 && u.inputs == 1u);
 }
 
 /* S32K attributes arrive as ivec4, CMP as one packed int */
 static void test_attr_kinds(void)
 {
     HleVshKey k = { .in_mask = 0x19, .int_mask = 0x08, .cmp_mask = 0x10 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
     dump("vsh_kinds");
     HT_CHECK(strstr(buf, "layout(location = 0) in vec4 v0_in;") != NULL);
     HT_CHECK(strstr(buf, "layout(location = 3) in ivec4 v3_in;") != NULL);
@@ -78,7 +106,7 @@ static void test_attr_kinds(void)
     HT_CHECK(strstr(buf, "bitfieldExtract(v4p, 22, 10)") != NULL);
     /* a "3W" array (size 7, D3D's FLOAT2H): x, y and w, z 0 */
     HleVshKey k3 = { .in_mask = 0x19 | (1u << (16 + 3)), .int_mask = 0x08, .cmp_mask = 0x10 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k3, buf, sizeof(buf)) > 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k3, -1, buf, sizeof(buf)) > 0);
     dump("vsh_3w");
     HT_CHECK(strstr(buf, "v3 = vec4(v3.xy, 0.0, v3.z);") != NULL);
     HT_CHECK(strstr(buf, "v0 = vec4(v0.xy, 0.0, v0.z);") == NULL);
@@ -88,7 +116,7 @@ static void test_attr_kinds(void)
 static void test_no_final(void)
 {
     HleVshKey k = { .in_mask = 1 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS - 1, &k, buf, sizeof(buf)) == 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS - 1, &k, -1, buf, sizeof(buf)) == 0);
 }
 
 /* stops at the FINAL instruction (trailing garbage ignored) */
@@ -98,37 +126,45 @@ static void test_stops_at_final(void)
     memcpy(t, k_prog, sizeof(k_prog));
     memset(t[NSLOTS], 0xFF, sizeof(t[NSLOTS]));
     HleVshKey k = { .in_mask = 1 };
-    size_t a = hle_vsh_glsl(&t[0][0], NSLOTS + 1, &k, buf, sizeof(buf));
+    size_t a = hle_vsh_glsl(&t[0][0], NSLOTS + 1, &k, -1, buf, sizeof(buf));
     HT_CHECK(a > 0);
     HT_CHECK(strstr(buf, "slot 8") == NULL);
 }
 
-/* a program writing no oFog is not fogged: factor 1 under FOGTABLEMODE
- * NONE, distance 0 under the table modes (Halo's Bink movie quad) */
+/* a program writing no oFog takes the fog the vertex 6 before it left, by
+ * its index from the push block (vk/draw.c puts what was left there, or
+ * unfogged: factor 1 under FOGTABLEMODE NONE, distance 0 under the table
+ * modes, Halo's Bink movie quad), whatever the fog mode; a program writing
+ * oFog its own */
 static void test_unwritten_fog(void)
 {
     uint32_t t[NSLOTS][4];
     memcpy(t, k_prog, sizeof(k_prog));
     memset(t[3], 0, sizeof(t[3]));              /* RCP oFog -> NOP */
     HleVshKey k = { .in_mask = 1 };
-    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
-    HT_CHECK(strstr(buf, "vFog = 1.0;") != NULL);
+    const char *carry = "{ int m = gl_VertexIndex % 6; vFog = pc.mvp[m >> 2][m & 3]; }";
+    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, carry) != NULL);
     HT_CHECK(strstr(buf, "oFog.x =") == NULL);
     k.fog_table = 1;
-    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, buf, sizeof(buf)) > 0);
-    HT_CHECK(strstr(buf, "vFog = 0.0;") != NULL);
+    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, carry) != NULL);
+    memcpy(t, k_prog, sizeof(k_prog));
+    HT_CHECK(hle_vsh_glsl(&t[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
+    HT_CHECK(strstr(buf, "vFog = oFog.x;") != NULL && strstr(buf, carry) == NULL);
 }
 
 /* a buffer too small fails instead of truncating */
 static void test_overflow(void)
 {
     HleVshKey k = { .in_mask = 1 };
-    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, buf, 512) == 0);
+    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, 512) == 0);
 }
 
 int main(void)
 {
     HT_RUN(test_program);
+    HT_RUN(test_uses);
     HT_RUN(test_attr_kinds);
     HT_RUN(test_no_final);
     HT_RUN(test_stops_at_final);

@@ -6,6 +6,9 @@
  * its upper part.
  */
 #include "native/app/ui/pointer.h"
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 
 #include <math.h>
 #include <stdlib.h>
@@ -140,6 +143,12 @@ void ptr_art(float scale, uint32_t *argb, int *size, int *hot)
 
 void ptr_install(SDL_Window *win)
 {
+#ifdef XBASED_UWP
+    /* SDL3-uwp makes no cursor of its own: a color cursor comes back without
+     * a CoreCursor, and setting it read through that (the console's crash at
+     * the start). The system's arrow stays. */
+    (void)win;
+#else
     static SDL_Cursor *cur;
     if (!cur) {
         float scale = win ? SDL_GetWindowDisplayScale(win) : 1.0f;
@@ -167,4 +176,13 @@ void ptr_install(SDL_Window *win)
     if (cur) {
         SDL_SetCursor(cur);
     }
+#endif
 }
+
+#ifdef XBASED_UWP
+void ptr_hide(SDL_Window *win)
+{
+    SDL_HideCursor();
+    uwp_pointer_hide(win);
+}
+#endif

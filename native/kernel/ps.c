@@ -80,6 +80,9 @@ static unsigned stack_over_map(NcVm *vm, uint32_t top)
 {
     unsigned n = 0;
     for (uint32_t p = top; p < top + STACK_OVER; p += NC_PAGE) {
+        if (!nc_vm_free_bytes(vm)) {
+            break;                      /* (none of what others have: nc_ps_over_give_back) */
+        }
         if (nc_vm_phys(vm, p) == UINT32_MAX && nc_vm_alloc_at(vm, p, NC_PAGE, NULL)) {
             memset(nc_vm_host(vm, p), 0, NC_PAGE);
             n++;
@@ -279,6 +282,56 @@ void nc_ps_old_stacks(NcKernel *k)
     if (n) {
         nc_log("xbased-native", "ps: %u threads from an older state: the pages over their stacks", n);
     }
+}
+
+/* RAM ran out (vm.c nc_vm_short_hook): the pages over the stacks' tops
+ * (thread_create) go back, the running thread's last, at least want bytes
+ * if there are; the console spends no RAM there. SSX on Tour sizes its heap
+ * by failures and leaves 1408 KiB for the rest, as the console does; with
+ * 16 KiB over each of its ten threads' stacks, the stack of its last loader
+ * thread (the .big archives' reader) found no page, and the loading screen
+ * stayed up with every thread waiting for it (#505). */
+/* the bytes nc_ps_over_give_back could give back */
+uint32_t nc_ps_over_bytes(NcKernel *k)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW) {
+            continue;
+        }
+        for (uint32_t p = t->stack_base; p < t->stack_base + STACK_OVER; p += NC_PAGE) {
+            n += nc_vm_phys(k->vm, p) != UINT32_MAX ? NC_PAGE : 0;
+        }
+    }
+    return n;
+}
+
+uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want)
+{
+    uint32_t freed = 0;
+    for (unsigned pass = 0; pass < 2 && freed < want; pass++) {
+        for (unsigned i = 0; i < NC_MAX_THREADS && freed < want; i++) {
+            const NcThread *t = &k->threads[i];
+            if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW || (t == k->current) != (pass == 1)) {
+                continue;
+            }
+            for (uint32_t p = t->stack_base; p < t->stack_base + STACK_OVER; p += NC_PAGE) {
+                const uint32_t pa = nc_vm_phys(k->vm, p);
+                if (pa != UINT32_MAX) {
+                    nc_vm_unmap(k->vm, p, NC_PAGE);
+                    nc_vm_free_phys(k->vm, pa & ~(NC_PAGE - 1), NC_PAGE);
+                    freed += NC_PAGE;
+                }
+            }
+        }
+    }
+    static unsigned s_logged;
+    if (freed && s_logged++ < 8) {
+        nc_log("xbased-native", "ps: no page of RAM free: the %u KiB over the threads' stacks given back (first 8 "
+               "logged)", freed >> 10);
+    }
+    return freed;
 }
 
 /* KPCR fields that follow the running thread. */
@@ -559,7 +612,8 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
     if (cur && cur != next && cur->state == NC_T_TERMINATED) {
         /* Off its stack for good: the pages go back (titles start threads per
          * movie and load), the slot can hold a new thread. Its ETHREAD stays,
-         * signaled, for whoever still holds a handle. */
+         * signaled, for whoever still holds a handle, and goes with the last
+         * of them (now, if none is left: nc_ob_thread_gone). */
         const uint32_t end = cur->stack_base + STACK_OVER;  /* the pages over the top (thread_create, nc_ps_old_stacks) */
         for (uint32_t p = cur->stack_limit; p < end; p += NC_PAGE) {
             const uint32_t pa = nc_vm_phys(k->vm, p);
@@ -570,6 +624,7 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         }
         nc_ps_stack_free(k, cur->stack_limit, cur->stack_base - cur->stack_limit);
         cur->state = NC_T_FREE;
+        nc_ob_thread_gone(k, cur->ethread);
     }
     nc_frame_load(f, &next->ctx);
     next->fresh = false;
@@ -766,7 +821,7 @@ void nc_kernel_dump_threads(NcKernel *k, int fd)
         const bool cur = t == k->current;
         const uint32_t eip = cur && k->frame ? nc_frame_eip(k->frame) : nc_context_eip(&t->ctx);
         const uint32_t esp = cur && k->frame ? nc_frame_gpr(k->frame, NC_ESP) : nc_context_gpr(&t->ctx, NC_ESP);
-        int n = snprintf(line, sizeof(line), "xbased-native-frontier:   thread t%u %s prio %d%s eip %08x esp %08x",
+        int n = snprintf(line, sizeof(line), "xbased-native:   thread t%u %s prio %d%s eip %08x esp %08x",
                          t->id, k_state[t->state], t->priority, t->suspend ? " suspended" : "", eip, esp);
         if (t->state == NC_T_WAITING) {
             n += snprintf(line + n, sizeof(line) - (size_t)n, " | wait%s%s", t->wait.wait_all ? " all" : "",

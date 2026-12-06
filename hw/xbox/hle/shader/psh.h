@@ -1,11 +1,12 @@
 /*
  * xbased HLE GPU — Xbox pixel shaders (NV2A register combiners and texture
- * modes) -> GLSL 4.50 (spec §5.8; pure). The key is the pixel-shader
+ * modes) -> GLSL 4.50 (pure). The key is the pixel-shader
  * render-state block (5659 render states 0..56, which SetPixelShader loads
  * from the D3DPIXELSHADERDEF); the combiner constants are push constants.
  *
- * Interface: inputs location 0 vDiffuse, 1 vSpecular, 2..5 vTex0..3, 6 vFog
- * (as vsh.h / ff.h); set 0 bindless images and samplers; HleFfPush.
+ * Interface: inputs location 0 vDiffuse, 1 vSpecular, 2..5 vTex0..3, 6 vFog,
+ * 22 vSnap (noperspective: ff.h HLE_TEXEL_EDGE_GLSL) (as vsh.h / ff.h); set 0
+ * bindless images and samplers; HleFfPush.
  */
 #ifndef HW_XBOX_HLE_SHADER_PSH_H
 #define HW_XBOX_HLE_SHADER_PSH_H
@@ -79,7 +80,7 @@ typedef struct HlePshKey {
     uint8_t alpha_kill;                 /* stages with D3DTSS_ALPHAKILL (bits 0-3) */
     uint8_t vol;                        /* stages whose texture is a volume (bits 0-3):
                                            2D-coordinate modes fetch it in 3D, as the NV2A
-                                           (LLE): PROJECT2D at r = 0, bump-env at the
+                                           does: PROJECT2D at r = 0, bump-env at the
                                            coordinates' r; HLE_PSH_RECT: the stage the
                                            push block's fog.w names has its linear
                                            texture kept to its own size, part of a
@@ -96,6 +97,7 @@ typedef struct HlePshKey {
                                            v1 (a shader without one) */
     uint8_t sblend;                     /* the NV2A's signed blend equations (ff.h
                                            HleFfPsKey.sblend) */
+    uint8_t two_d;                      /* a 2D draw at a resolution scale (ff.h HleFfPsKey.two_d) */
     uint8_t dither;                     /* SET_DITHER_ENABLE into a 16-bit target: the colour
                                            dithered to its channels' steps as it is written,
                                            1 R5G6B5, 2 X1R5G5B5 / A1R5G5B5 (vk/draw.c

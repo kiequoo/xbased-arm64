@@ -1,6 +1,6 @@
 /*
- * xbased native core — a run's options, the arguments a front end passes on
- * (the app's NativeCoreActivity.getArguments, xboxrun's command line):
+ * xbased native core — a run's options, the arguments the front end passes on
+ * (native/app/win_main.c):
  *
  *   uncap            every frame presented at once, without waiting for
  *                    vblank (the HLE GPU's XBASED_HLE_UNCAP)
@@ -22,13 +22,15 @@
  *                    player n + 1; default player 1)
  *   voice=0|1        the Xbox Communicator in player 1's controller, the
  *                    system's microphone and speakers (#254)
+ *   mu=0|1           a memory unit in player 1's controller, its files the
+ *                    data folder's mu (#533)
  *   video=FLAGS      the console's video settings (XC_VIDEO_FLAGS, hex)
  *   avpack=hdtv|standard|svideo|scart|vga   its AV cable
  *   hrtf=0|1         the 3D voices' HRTF filters (1, the default)
  *   pal60=0|1        PAL titles at 60 Hz (1, the default: PAL-60 on) or 50
  *   lang=N           its language (XC_LANGUAGE: 1 English ... 9 Portuguese)
  *   langfixed=1      that language kept on a disc that seems to lack it
- *   clock=MS         its clock's distance from the phone's time
+ *   clock=MS         its clock's distance from the computer's time
  *   tz=MINUTES       its time zone, east of UTC
  *   net=off|nat|lan|kai  its network (native/net/net.h); with it dns=,
  *                    lanport=, lanbcast=, lanpeers=, kai=

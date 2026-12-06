@@ -41,6 +41,8 @@ bool nc_nbd_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)
 void nc_chd_detach(int fd) { (void)fd; }
 bool nc_chd_is(int fd) { (void)fd; return false; }
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
+uint64_t nc_chd_size(int fd) { (void)fd; return 0; }
+uint64_t nc_nbd_size(int fd) { (void)fd; return 0; }
 
 static int g_fail;
 #define CHECK(c)                                                                                                       \
@@ -78,6 +80,7 @@ static const TFile k_files[] = {
     { "MAPS/a", 10 },
     { "MAPS/B", 11 },
     { "MAPS/c.map", 12 },
+    { "flash/loadscreen_career_tournament_Full_Name.xbck", 77 },   /* past 42 characters, whole */
 };
 #define NFILES (sizeof(k_files) / sizeof(k_files[0]))
 #define MANY 60             /* names in one folder: a table of more than a sector */
@@ -261,6 +264,14 @@ int main(void)
         CHECK(put_file(rel, 100 + i, 17 * i));
     }
 
+    /* names past FATX's 42 characters as a tool cut them: the first 42, and a
+     * stem cut so that the extension stays (#538) */
+    static const char *const k_cut[] = { "flash/loadscreen_career_tournament_DetMuscle.xbc",
+                                         "flash/loadscreen_career_tournament_StreetX_.xbck" };
+    for (unsigned i = 0; i < 2; i++) {
+        CHECK(put_file(k_cut[i], 300 + i, 33 + i));
+    }
+
     /* the path a front end hands over: the folder, or its default.xbe */
     char xbe[1024], got[1024] = "untouched";
     mkpath(xbe, sizeof(xbe), "default.xbe");
@@ -305,6 +316,10 @@ int main(void)
         CHECK(!nc_disc_find(&d, "media/missing.dat", &f));
         CHECK(!nc_disc_find(&d, "missing/big.dat", &f));
         CHECK(!nc_disc_find(&d, "media/big.dat/x", &f));    /* a file is no folder */
+        CHECK(check_file(&d, "flash/loadscreen_career_tournament_DetMuscle.xbck", 300, 33));
+        CHECK(check_file(&d, "FLASH/loadscreen_career_tournament_StreetX_B.xbck", 301, 34));
+        CHECK(!nc_disc_find(&d, "flash/loadscreen_career_tournament_Elsewhere.xbck", &f));
+        CHECK(!nc_disc_find(&d, "flash/loadscreen_career_tournament_DetMusc", &f));  /* (42 or less: exact) */
         /* the folders, each name once */
         check_table(&d, "media", 1, 1);
         check_table(&d, "media/Sound", 2, 0);
@@ -340,8 +355,13 @@ int main(void)
         mkpath(p, sizeof(p), k_files[i].rel);
         unlink(p);
     }
-    static const char *const k_dirs[] = { "many", "media/Sound", "media", "MAPS", "" };
-    for (unsigned i = 0; i < 5; i++) {
+    for (unsigned i = 0; i < 2; i++) {
+        char p[1024];
+        mkpath(p, sizeof(p), k_cut[i]);
+        unlink(p);
+    }
+    static const char *const k_dirs[] = { "many", "media/Sound", "media", "MAPS", "flash", "" };
+    for (unsigned i = 0; i < 6; i++) {
         char p[1024];
         mkpath(p, sizeof(p), k_dirs[i]);
         rmdir(p);

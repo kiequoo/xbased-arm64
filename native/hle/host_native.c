@@ -9,7 +9,6 @@
 
 #include "hw/xbox/hle/host.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -133,7 +132,7 @@ int hle_va_rw(uint32_t va, void *buf, size_t len, bool write)
         if (pa == UINT32_MAX || va >= 0xFD000000u) {
             return -1; /* unmapped, or a device window */
         }
-        if (pa < g_vm->ram_size) {
+        if (pa < g_vm->phys_end) {
             /* The RAM view, never protected; a write is a guest write. */
             if (write) {
                 memcpy(g_vm->phys + pa, b, n);
@@ -192,28 +191,35 @@ int hle_host_anisotropy(void)
     return g_anisotropy;
 }
 
-/* A custom Vulkan driver's entry point (the app loads Turnip through
- * adrenotools), or the system driver's. */
-static PFN_vkGetInstanceProcAddr g_custom_gipa;
+#ifdef XBASED_UWP
+#include <windows.h>
+WINBASEAPI HMODULE WINAPI LoadPackagedLibrary(LPCWSTR lpwLibFileName, DWORD Reserved);
+#endif
 
-void nc_hle_set_vk_loader(void *gipa)
-{
-    g_custom_gipa = (PFN_vkGetInstanceProcAddr)gipa;
-}
-
+/* The system driver's entry point. */
 void *hle_host_vk_loader(void)
 {
     static PFN_vkGetInstanceProcAddr gipa;
-    if (g_custom_gipa) {
-        return (void *)g_custom_gipa;
-    }
-#ifdef __ANDROID__
-    if (!gipa) {
-        void *lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
-        if (!gipa) {
-            nc_log("xbased-native-hle", "no Vulkan loader: %s", dlerror());
+#ifdef XBASED_UWP
+    /* the Xbox: no Vulkan loader, the package's own driver (Mesa's Dozen,
+     * Vulkan on Direct3D 12) called as the loader would, through its ICD
+     * entry points */
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        HMODULE m = LoadPackagedLibrary(L"vulkan_dzn.dll", 0);
+        if (!m) {
+            nc_log("xbased-native", "vk: vulkan_dzn.dll didn't load: %lu", GetLastError());
+            return NULL;
         }
+        typedef VkResult(VKAPI_PTR * NegotiateFn)(uint32_t *);
+        NegotiateFn neg = (NegotiateFn)(void *)GetProcAddress(m, "vk_icdNegotiateLoaderICDInterfaceVersion");
+        uint32_t ver = 5;
+        if (neg) {
+            neg(&ver);
+        }
+        gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(m, "vk_icdGetInstanceProcAddr");
+        nc_log("xbased-native", "vk: Dozen (vulkan_dzn.dll), ICD interface %u", ver);
     }
 #endif
     /* (desktop: none here, volk finds the system's loader, vulkan-1.dll or libvulkan.so.1) */
@@ -226,8 +232,3 @@ void hle_host_gpu_lost(const char *why)
     nc_hle_set_fatal(NC_FATAL_GPU_LOST, why);
 }
 
-/* Disc reads aren't counted here. */
-bool hle_host_disc_stats(uint64_t *ops, uint64_t *bytes, uint64_t *ns)
-{
-    return false;
-}

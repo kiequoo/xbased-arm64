@@ -6,6 +6,9 @@
 #include "native/app/ui/sound.h"
 
 #include <SDL3/SDL.h>
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,6 +101,18 @@ static float *make(int which, int *frames)
     return o;
 }
 
+#ifdef XBASED_UWP
+static void open_device(void)
+{
+    const SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, RATE};
+#ifdef XBASED_UWP
+    /* the Xbox: XAudio2 (SDL's device never opens there, uwp_audio.c) */
+    SDL_AudioStream *st = uwp_audio_open(&spec, 0, NULL, NULL);
+#else
+    SDL_AudioStream *st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+#endif
+    if (!st) {
+#else
 void snd_init(void)
 {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
@@ -106,13 +121,35 @@ void snd_init(void)
     const SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, RATE};
     S.st = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (!S.st) {
+#endif
         return;
     }
     for (int i = 0; i < SND_COUNT; i++) {
         S.buf[i] = make(i, &S.len[i]);
     }
+#ifdef XBASED_UWP
+#ifdef XBASED_UWP
+    uwp_audio_pause(st, false);
+#else
+    SDL_ResumeAudioStreamDevice(st);
+#endif
+    SDL_SetAtomicPointer((void **)&S.st, st);     /* the sounds made first */
+}
+
+
+void snd_init(void)
+{
+#ifndef XBASED_UWP
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        return;
+    }
+#endif
+    S.on = true;
+    open_device();
+#else
     SDL_ResumeAudioStreamDevice(S.st);
     S.on = true;
+#endif
 }
 
 void snd_enable(bool on)
@@ -122,18 +159,32 @@ void snd_enable(bool on)
 
 void snd_play(int which)
 {
+#ifdef XBASED_UWP
+    SDL_AudioStream *st = (SDL_AudioStream *)SDL_GetAtomicPointer((void **)&S.st);
+    if (!st || !S.on || which < 0 || which >= SND_COUNT) {
+        return;
+    }
+    /* a new sound cuts what is still queued: navigation stays crisp */
+    SDL_ClearAudioStream(st);
+    SDL_PutAudioStreamData(st, S.buf[which], S.len[which] * 2 * (int)sizeof(float));
+#else
     if (!S.st || !S.on || which < 0 || which >= SND_COUNT) {
         return;
     }
     /* a new sound cuts what is still queued: navigation stays crisp */
     SDL_ClearAudioStream(S.st);
     SDL_PutAudioStreamData(S.st, S.buf[which], S.len[which] * 2 * (int)sizeof(float));
+#endif
 }
 
 void snd_shutdown(void)
 {
     if (S.st) {
+#ifdef XBASED_UWP
+        uwp_audio_close(S.st);
+#else
         SDL_DestroyAudioStream(S.st);
+#endif
     }
     for (int i = 0; i < SND_COUNT; i++) {
         free(S.buf[i]);

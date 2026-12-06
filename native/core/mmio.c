@@ -1,10 +1,6 @@
 /*
- * xbased native core — device MMIO through fault decoding.
- *
- * The JIT reaches guest memory with ordinary arm64 loads and stores: [x19,
- * wAddr, uxtw] register-offset forms, or immediate/unscaled forms off a
- * computed address. The fault address is the access address, so only the
- * transfer (size, direction, extension, register) needs decoding.
+ * xbased native core — device MMIO through fault decoding (mmio.h): the
+ * faulting host instruction replayed (cpu/x64emu.h) against the device.
  */
 #include "native/core/mmio.h"
 #include <stdlib.h>
@@ -42,7 +38,7 @@ static const NcMmioDev *dev_at(uint32_t addr)
 {
     for (unsigned i = 0; i < g_ndevs; i++) {
         if (addr - g_devs[i].base < g_devs[i].size) {
-            return &g_devs[i];
+            return !g_devs[i].owns || g_devs[i].owns(g_devs[i].opaque, addr - g_devs[i].base) ? &g_devs[i] : NULL;
         }
     }
     return NULL;
@@ -411,13 +407,21 @@ bool nc_ram_access_span(const NcVm *vm, const siginfo_t *info, void *ucontext, u
         return false;
     }
     const uint32_t n = a.count * a.bytes, p0 = nc_vm_phys(vm, first);
-    if (p0 == UINT32_MAX || (p0 & (NC_PAGE - 1)) + n > NC_PAGE || (uint64_t)p0 + n > vm->ram_size) {
+    if (p0 == UINT32_MAX || (p0 & (NC_PAGE - 1)) + n > NC_PAGE || (uint64_t)p0 + n > vm->phys_end) {
         return false;
     }
     *lo = p0;
     *hi = p0 + n;
     *store = a.store;
     return true;
+}
+
+bool nc_ram_fault_reads(const siginfo_t *info, void *ucontext)
+{
+    const mcontext_t *mc = &((ucontext_t *)ucontext)->uc_mcontext;
+    Access a;
+    const uint32_t insn = *(const uint32_t *)(uintptr_t)mc->pc;
+    return decode(insn, &a) && !a.prefetch && !a.store;
 }
 
 bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
@@ -434,7 +438,7 @@ bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
     struct fpsimd_context *fp = a.fp ? fpsimd(uc) : NULL;
     const uint32_t n = a.count * a.bytes, pa = nc_vm_phys(vm, first);
     if ((a.fp && !fp) || pa == UINT32_MAX || (pa & (NC_PAGE - 1)) + n > NC_PAGE ||
-        (uint64_t)pa + n > vm->ram_size) {
+        (uint64_t)pa + n > vm->phys_end) {
         return false;
     }
     for (unsigned e = 0; e < a.count; e++) {
@@ -591,13 +595,18 @@ bool nc_ram_access_span(const NcVm *vm, const siginfo_t *info, void *ucontext, u
     }
     const uint64_t g = nc_vm_guest_of(vm, (void *)(uintptr_t)a.ea);
     const uint32_t p0 = g == UINT64_MAX ? UINT32_MAX : nc_vm_phys(vm, (uint32_t)g);
-    if (p0 == UINT32_MAX || (p0 & (NC_PAGE - 1)) + a.bytes > NC_PAGE || (uint64_t)p0 + a.bytes > vm->ram_size) {
+    if (p0 == UINT32_MAX || (p0 & (NC_PAGE - 1)) + a.bytes > NC_PAGE || (uint64_t)p0 + a.bytes > vm->phys_end) {
         return false;
     }
     *lo = p0;
     *hi = p0 + a.bytes;
     *store = a.write;
     return true;
+}
+
+bool nc_ram_fault_reads(const siginfo_t *info, void *ucontext)
+{
+    return nc_x64_fault_reads(ucontext, (uint64_t)(uintptr_t)info->si_addr);
 }
 
 bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
@@ -609,7 +618,7 @@ bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
     }
     const uint64_t g = nc_vm_guest_of(vm, (void *)(uintptr_t)a.ea);
     const uint32_t pa = g == UINT64_MAX ? UINT32_MAX : nc_vm_phys(vm, (uint32_t)g);
-    if (pa == UINT32_MAX || (pa & (NC_PAGE - 1)) + a.bytes > NC_PAGE || (uint64_t)pa + a.bytes > vm->ram_size) {
+    if (pa == UINT32_MAX || (pa & (NC_PAGE - 1)) + a.bytes > NC_PAGE || (uint64_t)pa + a.bytes > vm->phys_end) {
         return false;
     }
     uint8_t data[16];
@@ -624,7 +633,7 @@ bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
     return true;
 }
 
-#endif
+#endif /* !defined(__x86_64__) / x86-64 */
 
 /* nc_mmio_access's store may run again (nc_mmio_retry); one was asked for */
 static __thread bool t_retry_ok, t_retry;

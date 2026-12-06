@@ -5,8 +5,7 @@
  * ROM), flashrom_path (the BIOS), eeprom_path (the EEPROM, default beside
  * xemu.toml) and hdd_path (the hard disk: qcow2, or raw). The disk's E:
  * partition is FATX; its UDATA and TDATA trees are copied into the hard
- * disk folder's Partition1, then re-signed as the Android app's
- * SaveResigner does (android/.../data/hdd/SaveResigner.kt):
+ * disk folder's Partition1, then re-signed:
  *
  * Games sign with XAPI's XCalculateSignature: roamable = HMAC-SHA1(title
  * key, data), the title key being HMAC-SHA1(certificate key, the XBE
@@ -196,6 +195,7 @@ typedef struct Disk {
     } l2c[16];
     unsigned l2next;
     uint8_t *cl, *zbuf;         /* a cluster's bytes; a compressed one's */
+    uint64_t size;              /* the disk's bytes (qcow2: as the guest sees it) */
     char err[200];
 } Disk;
 
@@ -218,9 +218,12 @@ static bool disk_open(Disk *d, const char *path)
         return false;
     }
     if (memcmp(h, "QFI\xfb", 4)) {
+        const Sint64 sz = SDL_GetIOSize(d->io);
+        d->size = sz > 0 ? (uint64_t)sz : 0;
         return true;    /* raw */
     }
     d->qcow = true;
+    d->size = rd64be(h + 24);
     const uint32_t ver = rd32be(h + 4);
     d->cbits = (int)rd32be(h + 20);
     if (ver < 2 || ver > 3 || rd64be(h + 8) || d->cbits < 9 || d->cbits > 21 || rd32be(h + 32) ||
@@ -363,7 +366,9 @@ typedef struct FxEntry {
     uint32_t first, size, written;
 } FxEntry;
 
-static bool fatx_open(Fatx *f, Disk *d, uint64_t base, uint64_t size)
+/* A FATX volume at base: its sectors 512 bytes (the hard disk's) or 4096 (a
+ * memory unit's: 4 a cluster as the console and xemu format one) */
+static bool fatx_open(Fatx *f, Disk *d, uint64_t base, uint64_t size, uint32_t sector)
 {
     memset(f, 0, sizeof(*f));
     f->d = d;
@@ -377,7 +382,11 @@ static bool fatx_open(Fatx *f, Disk *d, uint64_t base, uint64_t size)
         return false;
     }
     f->root = rd32le(sb + 12);
-    f->csize = spc * 512;
+    /* (xbased's own images before #583 said 32: 16 KB in 512-byte sectors) */
+    f->csize = sector == 4096 && spc == 32 ? 16384 : spc * sector;
+    if (f->csize > (1u << 20)) {
+        return false;
+    }
     const uint64_t clusters = size / f->csize;
     f->wide = clusters >= 0xFFF0;
     const uint64_t es = f->wide ? 4 : 2;
@@ -657,6 +666,7 @@ typedef struct Hit {
     int kind;
     int holder;             /* -1: the signature is in this file; else in that file of the list */
     uint32_t off;
+    int title;              /* its title's index in the keys */
 } Hit;
 
 static uint8_t *load(const char *p, size_t *n)
@@ -832,7 +842,7 @@ static void write_at(const char *p, uint32_t off, const uint8_t sig[20])
 
 /* ContentMeta.xbx: its header [0x14, header size) signed at 0 with
  * HMAC(HMAC(HD key, title id at 0x24), header). */
-static bool resign_content(const char *p, const uint8_t *d, size_t n, const Keys *k)
+static bool resign_content(const char *p, const uint8_t *d, size_t n, const Keys *k, bool to_xemu)
 {
     if (n < 0x28) {
         return false;
@@ -842,12 +852,12 @@ static bool resign_content(const char *p, const uint8_t *d, size_t n, const Keys
         return false;
     }
     uint8_t ck[20], sig[20];
-    hmac(k->src_hd, 16, d + 0x24, 4, ck);
+    hmac(to_xemu ? k->dst_hd : k->src_hd, 16, d + 0x24, 4, ck);
     hmac(ck, 20, d + 0x14, size - 0x14, sig);
     if (memcmp(d, sig, 20)) {
         return false;
     }
-    hmac(k->dst_hd, 16, d + 0x24, 4, ck);
+    hmac(to_xemu ? k->src_hd : k->dst_hd, 16, d + 0x24, 4, ck);
     hmac(ck, 20, d + 0x14, size - 0x14, sig);
     write_at(p, 0, sig);
     return true;
@@ -889,7 +899,9 @@ static int cmp_span(const void *x, const void *y)
 
 #define LOG(...) (r->log ? (void)fprintf(r->log, __VA_ARGS__) : (void)0)
 
-static void resign(Run *r, const char *root, Keys *k, XiReport *rep)
+/* The files' signatures made xbased's (to_xemu: xbased's made xemu's
+ * console's, for a memory unit's image taken out). */
+static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xemu)
 {
     Hit *hits = calloc((size_t)r->nfiles * 3 + 1, sizeof(Hit));
     int nh = 0;
@@ -919,7 +931,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep)
             continue;
         }
         if (!SDL_strcasecmp(base_name(rel), "ContentMeta.xbx")) {
-            if (resign_content(p, d, n, k)) {
+            if (resign_content(p, d, n, k, to_xemu)) {
                 rep->resigned++;
                 LOG("%s: content signature replaced\n", rel);
             } else {
@@ -942,15 +954,21 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep)
             continue;
         }
         Hit h;
-        bool found = find_sig(r, root, fi, d, (uint32_t)n, k->auth[ti], k->src_hd, &h);
-        const int nhead = find_header_sigs(fi, d, (uint32_t)n, k->auth[ti], k->src_hd, found ? &h : NULL, hits + nh);
+        const uint8_t *auth = to_xemu ? k_zero : k->auth[ti], *hd = to_xemu ? k->dst_hd : k->src_hd;
+        bool found = find_sig(r, root, fi, d, (uint32_t)n, auth, hd, &h);
+        const int nhead = find_header_sigs(fi, d, (uint32_t)n, auth, hd, found ? &h : NULL, hits + nh);
+        for (int i = 0; i < nhead; i++) {
+            hits[nh + i].title = ti;
+        }
+        h.title = ti;
         for (int i = 0; i < nhead; i++) {
             LOG("%s: %s signature of its header [0, %u) at %u\n", rel, hits[nh + i].kind == NOROAM ? "console" : "roaming",
                 hits[nh + i].b, hits[nh + i].off);
         }
         nh += nhead;
         if (!found && !nhead) {
-            found = find_sig_wide(fi, d, (uint32_t)n, k->auth[ti], k->src_hd, &h);
+            found = find_sig_wide(fi, d, (uint32_t)n, auth, hd, &h);
+            h.title = ti;
         }
         if (found) {
             hits[nh++] = h;
@@ -983,9 +1001,9 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep)
                 continue;
             }
             uint8_t sig[20], nr[20];
-            hmac(k_zero, 16, d + hits[i].a, hits[i].b - hits[i].a, sig);
+            hmac(to_xemu ? k->auth[hits[i].title] : k_zero, 16, d + hits[i].a, hits[i].b - hits[i].a, sig);
             if (hits[i].kind == NOROAM) {
-                hmac(k->dst_hd, 16, sig, 20, nr);
+                hmac(to_xemu ? k->src_hd : k->dst_hd, 16, sig, 20, nr);
                 memcpy(sig, nr, 20);
             }
             SDL_free(d);
@@ -1148,7 +1166,7 @@ static int import_thread(void *arg)
         snprintf(rep.error, sizeof(rep.error), "%s", disk.err);
         goto out;
     }
-    if (!fatx_open(&r->fx, &disk, E_OFFSET, E_SIZE)) {
+    if (!fatx_open(&r->fx, &disk, E_OFFSET, E_SIZE, 512)) {
         snprintf(rep.error, sizeof(rep.error), "xemu's hard disk image has no E: drive xbased can read");
         goto out;
     }
@@ -1198,7 +1216,7 @@ static int import_thread(void *arg)
         k->n = r->ntitles;
         memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
     }
-    resign(r, p1, k, &rep);
+    resign(r, p1, k, &rep, false);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
     rep.ok = true;
@@ -1425,7 +1443,7 @@ static int folder_thread(void *arg)
         k->n = r->ntitles;
         memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
     }
-    resign(r, p1, k, &rep);
+    resign(r, p1, k, &rep, false);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
     rep.ok = true;
@@ -1454,6 +1472,226 @@ void xi_start_folder(const char *folder, const char *toml, const char *hdd)
     snprintf(g_toml, sizeof(g_toml), "%s", toml ? toml : "");
     snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
     SDL_Thread *t = SDL_CreateThread(folder_thread, "save-import", NULL);
+    if (t) {
+        SDL_DetachThread(t);
+    } else {
+        SDL_SetAtomicInt(&g_running, 0);
+    }
+}
+
+/* ---- downloads and title updates from a folder (#516): E:\TDATA, a folder
+ * holding it, a title's folder in it (its $c downloads, its $u updates), its
+ * $c or $u folder, or one download's folder (its ContentMeta.xbx names the
+ * title), copied into Partition1's TDATA as they are; their ContentMeta.xbx
+ * signed for this console after (xi_resign_downloads). No keys are needed. */
+
+/* p's last part, with either separator, a trailing one left out */
+static void last_part(const char *p, char *out, size_t n)
+{
+    char t[1100];
+    snprintf(t, sizeof(t), "%s", p);
+    size_t l = strlen(t);
+    while (l > 1 && (t[l - 1] == '/' || t[l - 1] == '\\')) {
+        t[--l] = 0;
+    }
+    const char *a = strrchr(t, '/'), *b = strrchr(t, '\\');
+    const char *s = a > b ? a : b;
+    snprintf(out, n, "%s", s ? s + 1 : t);
+}
+
+/* p's folder above it ("" at the top) */
+static void parent_of(const char *p, char *out, size_t n)
+{
+    snprintf(out, n, "%s", p);
+    size_t l = strlen(out);
+    while (l > 1 && (out[l - 1] == '/' || out[l - 1] == '\\')) {
+        out[--l] = 0;
+    }
+    char *a = strrchr(out, '/'), *b = strrchr(out, '\\');
+    char *s = a > b ? a : b;
+    if (s) {
+        *s = 0;
+    } else {
+        out[0] = 0;
+    }
+}
+
+/* A file copied in slices (downloads are larger than saves); false: it
+ * couldn't be written */
+static bool copy_file_stream(const char *src, const char *dst)
+{
+    SDL_IOStream *in = SDL_IOFromFile(src, "rb");
+    if (!in) {
+        return true;    /* unreadable: left out */
+    }
+    SDL_IOStream *out = SDL_IOFromFile(dst, "wb");
+    if (!out) {
+        SDL_CloseIO(in);
+        return false;
+    }
+    static uint8_t buf[1 << 20];
+    bool ok = true;
+    for (;;) {
+        const size_t n = SDL_ReadIO(in, buf, sizeof(buf));
+        if (!n) {
+            break;
+        }
+        if (SDL_WriteIO(out, buf, n) != n) {
+            ok = false;
+            break;
+        }
+    }
+    SDL_CloseIO(in);
+    ok = SDL_CloseIO(out) && ok;
+    return ok;
+}
+
+static void copy_content_tree(Run *r, const char *from, const char *to, int depth)
+{
+    if (depth > 8 || r->failed) {
+        return;
+    }
+    SDL_CreateDirectory(to);
+    int n = 0;
+    char **names = SDL_GlobDirectory(from, NULL, 0, &n);
+    for (int i = 0; names && i < n && !r->failed; i++) {
+        char src[1300], dst[1300];
+        if (strpbrk(names[i], "/\\")) {
+            continue;   /* (the glob lists the whole tree: this level's own, the call below the rest) */
+        }
+        snprintf(src, sizeof(src), "%s/%s", from, names[i]);
+        snprintf(dst, sizeof(dst), "%s/%s", to, names[i]);
+        SDL_PathInfo pi;
+        if (!SDL_GetPathInfo(src, &pi)) {
+            continue;
+        }
+        if (pi.type == SDL_PATHTYPE_DIRECTORY) {
+            copy_content_tree(r, src, dst, depth + 1);
+            continue;
+        }
+        if (pi.type != SDL_PATHTYPE_FILE) {
+            continue;
+        }
+        if (!copy_file_stream(src, dst)) {
+            r->failed = true;
+            snprintf(r->err, sizeof(r->err), "%s can't be written", dst);
+            break;
+        }
+        const time_t t = (time_t)(pi.modify_time / 1000000000);
+        struct utimbuf u = {t, t};
+        utime(dst, &u);
+        r->nfiles++;
+    }
+    SDL_free(names);
+}
+
+/* src into TDATA/<id>[/sub] */
+static void copy_content(Run *r, const char *src, uint32_t id, const char *tdata, const char *sub)
+{
+    char to[1400];
+    snprintf(to, sizeof(to), "%s/%08x", tdata, id);
+    if (sub && sub[0]) {
+        SDL_CreateDirectory(to);
+        const size_t l = strlen(to);
+        snprintf(to + l, sizeof(to) - l, "/%s", sub);
+    }
+    copy_content_tree(r, src, to, 0);
+    add_title(r, id);
+}
+
+static void copy_content_titles(Run *r, const char *dir, const char *tdata)
+{
+    int n = 0;
+    char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
+    for (int i = 0; names && i < n && !r->failed; i++) {
+        char src[1300];
+        snprintf(src, sizeof(src), "%s/%s", dir, names[i]);
+        if (hex8(names[i]) && is_dir(src)) {
+            copy_content(r, src, (uint32_t)strtoul(names[i], NULL, 16), tdata, NULL);
+        }
+    }
+    SDL_free(names);
+}
+
+/* the title ID a download's ContentMeta.xbx names (at 0x24), 0 if none */
+static uint32_t meta_title(const char *dir)
+{
+    char p[1300];
+    snprintf(p, sizeof(p), "%s/ContentMeta.xbx", dir);
+    size_t len = 0;
+    uint8_t *d = load(p, &len);
+    const uint32_t id = d && len >= 0x28 ? rd32le(d + 0x24) : 0;
+    SDL_free(d);
+    return id;
+}
+
+static int content_thread(void *arg)
+{
+    (void)arg;
+    XiReport rep = {0};
+    rep.content = true;
+    Run *r = calloc(1, sizeof(Run));
+    char p1[1200], tdata[1300], base[300], up[1100], upbase[300], sub[1300];
+    uint32_t id;
+    if (!r) {
+        snprintf(rep.error, sizeof(rep.error), "out of memory");
+        goto out;
+    }
+    snprintf(p1, sizeof(p1), "%s/Partition1", g_hdd);
+    SDL_CreateDirectory(p1);
+    area_dir(p1, "TDATA", tdata, sizeof(tdata));
+    SDL_CreateDirectory(tdata);
+    last_part(g_folder, base, sizeof(base));
+    parent_of(g_folder, up, sizeof(up));
+    last_part(up, upbase, sizeof(upbase));
+    area_dir(g_folder, "TDATA", sub, sizeof(sub));
+    if (is_dir(sub)) {
+        copy_content_titles(r, sub, tdata);                 /* a folder holding TDATA */
+    } else if (!SDL_strcasecmp(base, "TDATA")) {
+        copy_content_titles(r, g_folder, tdata);
+    } else if (hex8(base)) {
+        copy_content(r, g_folder, (uint32_t)strtoul(base, NULL, 16), tdata, NULL);
+    } else if ((!SDL_strcasecmp(base, "$c") || !SDL_strcasecmp(base, "$u")) && hex8(upbase)) {
+        copy_content(r, g_folder, (uint32_t)strtoul(upbase, NULL, 16), tdata,
+                     base[1] == 'u' || base[1] == 'U' ? "$u" : "$c");
+    } else if ((id = meta_title(g_folder)) != 0) {
+        char where[400];
+        snprintf(where, sizeof(where), "$c/%s", base);      /* one download */
+        copy_content(r, g_folder, id, tdata, where);
+    } else {
+        copy_content_titles(r, g_folder, tdata);            /* title folders */
+    }
+    if (r->failed) {
+        snprintf(rep.error, sizeof(rep.error), "%s", r->err);
+        goto out;
+    }
+    if (!r->ntitles || !r->nfiles) {
+        snprintf(rep.error, sizeof(rep.error), "no downloads or updates in %s (E:\\TDATA, a title ID's folder in it, "
+                 "or a download's folder with its ContentMeta.xbx)", g_folder);
+        goto out;
+    }
+    for (int i = 0; i < r->ntitles; i++) {
+        rep.resigned += xi_resign_downloads(g_hdd, r->titles[i]);
+    }
+    rep.files = r->nfiles;
+    rep.titles = r->ntitles;
+    rep.ok = true;
+out:
+    free(r);
+    g_report = rep;
+    SDL_SetAtomicInt(&g_have_report, 1);
+    SDL_SetAtomicInt(&g_running, 0);
+    return 0;
+}
+
+void xi_start_content(const char *folder, const char *hdd)
+{
+    if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
+        return;
+    }
+    snprintf(g_folder, sizeof(g_folder), "%s", folder);
+    snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
+    SDL_Thread *t = SDL_CreateThread(content_thread, "content-import", NULL);
     if (t) {
         SDL_DetachThread(t);
     } else {
@@ -1550,4 +1788,684 @@ int xi_resign_downloads(const char *hdd, uint32_t title_id)
     }
     SDL_free(names);
     return done;
+}
+
+/* ------------------------------------------------------------ memory unit */
+
+/* A memory unit's image (#533): xemu's xmu.img, 8 MB of FATX from its first
+ * byte (raw, or qcow2), into the memory unit's folder (<hdd>/../mu, the
+ * kernel's: native/kernel/io.c) with its superblock (the unit's name) as
+ * <hdd>/../mu.raw; or that folder made into one. The saves re-signed each
+ * way with the keys of xemu's files when its xemu.toml is found: into
+ * xbased's on the way in, back into xemu's console's on the way out. */
+
+#define MU_IMG_BYTES 0x800000u
+#define MU_CLUSTER 16384u
+#define MU_DATA 0x2000u
+#define MU_NCLUSTERS ((MU_IMG_BYTES - MU_DATA) / MU_CLUSTER)
+
+static char g_img[1100];
+
+static void wr16le(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void wr32le(uint8_t *p, uint32_t v)
+{
+    wr16le(p, (uint16_t)v);
+    wr16le(p + 2, (uint16_t)(v >> 16));
+}
+
+
+/* xemu's console's keys (its EEPROM's HD key, its BIOS's certificate key)
+ * from the xemu.toml at tomlp, and this one's HD key; false without the
+ * EEPROM's. */
+static bool xemu_keys(const char *tomlp, const char *hdd, Keys *k)
+{
+    size_t tn = 0;
+    char *toml = tomlp && tomlp[0] ? SDL_LoadFile(tomlp, &tn) : NULL;
+    if (!toml) {
+        return false;
+    }
+    char eep[1100] = "", mcpxp[1100] = "", flashp[1100] = "";
+    if (!toml_value(toml, "eeprom_path", eep, sizeof(eep))) {
+        snprintf(eep, sizeof(eep), "%s", tomlp);
+        char *sl = strrchr(eep, '/'), *bs = strrchr(eep, '\\');
+        sl = bs > sl ? bs : sl;
+        snprintf(sl ? sl + 1 : eep, sizeof(eep) - (size_t)(sl ? sl + 1 - eep : 0), "eeprom.bin");
+    }
+    toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
+    toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
+    SDL_free(toml);
+    size_t en = 0, mn = 0, fn = 0;
+    uint8_t *ee = SDL_LoadFile(eep, &en);
+    const bool hd = ee && en >= 0x30 && eeprom_hd_key(ee, k->src_hd);
+    SDL_free(ee);
+    if (!hd) {
+        return false;
+    }
+    uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
+    uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
+    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
+    SDL_free(mcpx);
+    SDL_free(flash);
+    native_hd_key(hdd, k->dst_hd);
+    return true;
+}
+
+/* Everything under dir deleted (dir stays). */
+static void empty_dir(const char *dir, int depth)
+{
+    int n = 0;
+    char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
+    for (int i = 0; names && i < n; i++) {
+        if (strchr(names[i], '/') || strchr(names[i], '\\')) {
+            continue;   /* (a deeper one: its folder's turn) */
+        }
+        char p[1300];
+        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
+        if (is_dir(p) && depth < 16) {
+            empty_dir(p, depth + 1);
+        }
+        SDL_RemovePath(p);
+    }
+    SDL_free(names);
+}
+
+/* the title folders at the top of a list of copied files ("mu/<id>/...") */
+static void titles_of(Run *r)
+{
+    for (int i = 0; i < r->nfiles; i++) {
+        const char *s1 = strchr(r->files[i], '/');
+        const char *s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+        char id[9];
+        if (s2 && s2 - s1 == 9) {
+            memcpy(id, s1 + 1, 8);
+            id[8] = 0;
+            if (hex8(id)) {
+                add_title(r, (uint32_t)strtoul(id, NULL, 16));
+            }
+        }
+    }
+}
+
+static void keys_for(Run *r, Keys *k)
+{
+    if (k->have_cert) {
+        title_keys(r, k);
+    } else {
+        k->n = r->ntitles;
+        memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
+    }
+}
+
+/* the image at g_img into the unit's folder (what it held replaced) */
+static XiReport mu_import_do(void)
+{
+    XiReport rep = {0};
+    rep.mu = true;
+    Run *r = calloc(1, sizeof(Run));
+    Keys *k = calloc(1, sizeof(Keys));
+    Disk disk;
+    memset(&disk, 0, sizeof(disk));
+    char root[1200], mu[1300], raw[1300];
+    snprintf(root, sizeof(root), "%s/..", g_hdd);
+    snprintf(mu, sizeof(mu), "%s/mu", root);
+    snprintf(raw, sizeof(raw), "%s/mu.raw", root);
+    uint8_t sb[8192];           /* the superblock, then the FAT's first page */
+    if (!r || !k) {
+        snprintf(rep.error, sizeof(rep.error), "out of memory");
+        goto out;
+    }
+    if (!disk_open(&disk, g_img)) {
+        snprintf(rep.error, sizeof(rep.error), "%s can't be opened", g_img);
+        goto out;
+    }
+    if (disk.size < 0x100000 || disk.size > (64u << 20) || !disk_read(&disk, 0, sb, 4096)) {
+        snprintf(rep.error, sizeof(rep.error), "%s isn't a memory unit's image (FATX, as xemu's xmu.img)", g_img);
+        goto out;
+    }
+    if (memcmp(sb, "FATX", 4)) {
+        /* never formatted (an empty file of its size, #583): a console
+         * finds the unit "isn't working correctly" and erases it, so the
+         * unit here is left empty, its image to be made of it (erased) */
+        SDL_CreateDirectory(mu);
+        empty_dir(mu, 0);
+        SDL_RemovePath(raw);
+        rep.erased = rep.ok = true;
+        goto out;
+    }
+    if (!fatx_open(&r->fx, &disk, 0, disk.size, 4096)) {
+        snprintf(rep.error, sizeof(rep.error), "%s: its FATX can't be read", g_img);
+        goto out;
+    }
+    /* into a folder of its own, then put in the unit's place: a copy that
+     * fails partway leaves the unit as it was (its leftovers, newer than the
+     * image, would have gone out over it at the next sync) */
+    char in[1300], old[1300];
+    snprintf(in, sizeof(in), "%s/mu.in", root);
+    snprintf(old, sizeof(old), "%s/mu.old", root);
+    empty_dir(in, 0);
+    SDL_RemovePath(in);
+    copy_tree(r, r->fx.root, in, "mu", 0);
+    if (r->failed) {
+        snprintf(rep.error, sizeof(rep.error), "%s", r->err);
+        empty_dir(in, 0);
+        SDL_RemovePath(in);
+        goto out;
+    }
+    SDL_CreateDirectory(mu);
+    empty_dir(old, 0);
+    SDL_RemovePath(old);
+    if (!SDL_RenamePath(mu, old)) {
+        snprintf(rep.error, sizeof(rep.error), "the memory unit's folder is in use (%s)", SDL_GetError());
+        empty_dir(in, 0);
+        SDL_RemovePath(in);
+        goto out;
+    }
+    if (!SDL_RenamePath(in, mu)) {
+        snprintf(rep.error, sizeof(rep.error), "the memory unit's folder can't be replaced (%s)", SDL_GetError());
+        SDL_RenamePath(old, mu);
+        empty_dir(in, 0);
+        SDL_RemovePath(in);
+        goto out;
+    }
+    empty_dir(old, 0);
+    SDL_RemovePath(old);
+    /* its superblock (the name; the cluster size as the kernel answers it)
+     * and a FAT of the root alone, as the kernel's head of an unwritten unit:
+     * the files are the folder's */
+    wr32le(sb + 8, 32);
+    wr32le(sb + 12, 1);
+    memset(sb + 4096, 0, 4096);
+    wr16le(sb + 4096, 0xFFF8);
+    wr16le(sb + 4098, 0xFFFF);
+    SDL_SaveFile(raw, sb, sizeof(sb));
+    titles_of(r);
+    rep.files = r->nfiles;
+    rep.titles = r->ntitles;
+    char lp[1200];
+    snprintf(lp, sizeof(lp), "%smemory_unit.log", cfg_data_dir());
+    r->log = fopen(lp, "w");
+    LOG("image: %s (%s, %llu bytes)\n", g_img, disk.qcow ? "qcow2" : "raw", (unsigned long long)disk.size);
+    if (xemu_keys(g_toml, g_hdd, k)) {
+        LOG("keys: xemu's settings %s, BIOS key %s\n", g_toml, k->have_cert ? "found" : "not found");
+        rep.no_cert = !k->have_cert;
+        keys_for(r, k);
+        resign(r, root, k, &rep, false);
+    } else {
+        LOG("keys: none (no xemu settings or EEPROM): the signatures left as they were\n");
+        rep.no_keys = true;
+    }
+    LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
+        rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
+    rep.ok = true;
+out:
+    if (r && r->log) {
+        fclose(r->log);
+    }
+    disk_close(&disk);
+    free(r ? r->fx.fat : NULL);
+    free(r);
+    if (k) {
+        memset(k, 0, sizeof(*k));
+    }
+    free(k);
+    return rep;
+}
+
+/* ---- the image made: FATX as a console formats a memory unit (the
+ * superblock, its 16-bit FAT at 4 KB, 511 clusters of 16 KB from 8 KB, the
+ * root folder at cluster 1), the folders and files laid in cluster order */
+
+typedef struct MuImg {
+    uint8_t *img;
+    uint32_t next;          /* the next free cluster */
+    bool full;
+} MuImg;
+
+static uint8_t *mi_cluster(MuImg *m, uint32_t c)
+{
+    return m->img + MU_DATA + (size_t)(c - 1) * MU_CLUSTER;
+}
+
+/* n clusters chained, the first one's number (0: no room) */
+static uint32_t mi_alloc(MuImg *m, uint32_t n)
+{
+    if (!n || m->next + n - 1 > MU_NCLUSTERS) {
+        m->full = m->full || n;
+        return 0;
+    }
+    const uint32_t first = m->next;
+    uint8_t *fat = m->img + 0x1000;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t c = first + i;
+        wr16le(fat + c * 2, i + 1 < n ? (uint16_t)(c + 1) : 0xFFFF);
+    }
+    m->next += n;
+    return first;
+}
+
+/* FAT date and time (years from 2000), from a host time */
+static uint32_t fat_stamp(int64_t ns)
+{
+    const time_t t = (time_t)(ns / 1000000000);
+    struct tm tm;
+#ifdef _WIN32
+    if (gmtime_s(&tm, &t)) {
+        return 0;
+    }
+#else
+    if (!gmtime_r(&t, &tm)) {
+        return 0;
+    }
+#endif
+    if (tm.tm_year < 100) {
+        return 0;
+    }
+    const uint32_t date = (uint32_t)((tm.tm_year - 100) << 9 | (tm.tm_mon + 1) << 5 | tm.tm_mday);
+    const uint32_t time = (uint32_t)(tm.tm_hour << 11 | tm.tm_min << 5 | tm.tm_sec / 2);
+    return date << 16 | time;
+}
+
+/* the folder dir laid at its clusters; its first one */
+static uint32_t mi_dir(MuImg *m, const char *dir, int depth)
+{
+    int n = 0, count = 0;
+    char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
+    for (int i = 0; names && i < n; i++) {
+        count += name_ok(names[i]) && strlen(names[i]) <= 42;
+    }
+    const uint32_t nc = count ? (uint32_t)(count + 255) / 256 : 1;
+    const uint32_t first = mi_alloc(m, nc);
+    if (!first) {
+        SDL_free(names);
+        return 0;
+    }
+    for (uint32_t i = 0; i < nc; i++) {
+        memset(mi_cluster(m, first + i), 0xFF, MU_CLUSTER);     /* the list's end */
+    }
+    int e = 0;
+    for (int i = 0; names && i < n && !m->full; i++) {
+        const size_t len = strlen(names[i]);
+        if (!name_ok(names[i]) || len > 42) {
+            continue;
+        }
+        char p[1300];
+        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
+        SDL_PathInfo pi;
+        if (!SDL_GetPathInfo(p, &pi)) {
+            continue;
+        }
+        uint32_t at = 0, size = 0;
+        uint8_t attr = 0;
+        if (pi.type == SDL_PATHTYPE_DIRECTORY) {
+            attr = 0x10;
+            at = depth < 16 ? mi_dir(m, p, depth + 1) : 0;
+        } else if (pi.type == SDL_PATHTYPE_FILE && pi.size <= MU_IMG_BYTES) {
+            size = (uint32_t)pi.size;
+            if (size) {
+                size_t got = 0;
+                uint8_t *d = SDL_LoadFile(p, &got);
+                at = d && got == size ? mi_alloc(m, (size + MU_CLUSTER - 1) / MU_CLUSTER) : 0;
+                for (uint32_t c = 0; at && c * MU_CLUSTER < size; c++) {
+                    const uint32_t k = size - c * MU_CLUSTER < MU_CLUSTER ? size - c * MU_CLUSTER : MU_CLUSTER;
+                    memcpy(mi_cluster(m, at + c), d + (size_t)c * MU_CLUSTER, k);
+                }
+                SDL_free(d);
+            }
+        } else {
+            continue;
+        }
+        if (m->full) {
+            break;
+        }
+        uint8_t *de = mi_cluster(m, first + (uint32_t)e / 256) + (size_t)(e % 256) * 64;
+        memset(de, 0xFF, 64);
+        de[0] = (uint8_t)len;
+        de[1] = attr;
+        memcpy(de + 2, names[i], len);
+        wr32le(de + 0x2C, at);
+        wr32le(de + 0x30, size);
+        const uint32_t made = fat_stamp(pi.create_time), wrote = fat_stamp(pi.modify_time);
+        wr32le(de + 0x34, made ? made : wrote);
+        wr32le(de + 0x38, wrote);
+        wr32le(de + 0x3C, fat_stamp(pi.access_time) ? fat_stamp(pi.access_time) : wrote);
+        e++;
+    }
+    SDL_free(names);
+    return first;
+}
+
+/* the unit's folder made into an image at g_img */
+static XiReport mu_export_do(void)
+{
+    XiReport rep = {0};
+    rep.mu = rep.mu_out = true;
+    snprintf(rep.path, sizeof(rep.path), "%s", g_img);
+    Run *r = calloc(1, sizeof(Run));
+    Keys *k = calloc(1, sizeof(Keys));
+    MuImg m = {calloc(1, MU_IMG_BYTES), 1, false};
+    char root[1200], mu[1300], raw[1300], tmp[1300], from[1400];
+    snprintf(root, sizeof(root), "%s/..", g_hdd);
+    snprintf(mu, sizeof(mu), "%s/mu", root);
+    snprintf(raw, sizeof(raw), "%s/mu.raw", root);
+    snprintf(tmp, sizeof(tmp), "%s/mu-export", root);
+    snprintf(from, sizeof(from), "%s", mu);
+    if (!r || !k || !m.img) {
+        snprintf(rep.error, sizeof(rep.error), "out of memory");
+        goto out;
+    }
+    if (xemu_keys(g_toml, g_hdd, k)) {
+        /* a copy re-signed for xemu's console, the unit's own files as they are */
+        SDL_CreateDirectory(tmp);
+        empty_dir(tmp, 0);
+        snprintf(from, sizeof(from), "%s/mu", tmp);
+        copy_host_tree(r, mu, from, "mu", 0);
+        if (r->failed) {
+            snprintf(rep.error, sizeof(rep.error), "%s", r->err);
+            goto out;
+        }
+        titles_of(r);
+        rep.no_cert = !k->have_cert;
+        keys_for(r, k);
+        resign(r, tmp, k, &rep, true);
+        rep.titles = r->ntitles;
+    } else {
+        rep.no_keys = true;
+    }
+    /* the superblock: the unit's own (its name), else a fresh one */
+    size_t sn = 0;
+    uint8_t *sb = SDL_LoadFile(raw, &sn);
+    if (sb && sn >= 4096 && !memcmp(sb, "FATX", 4)) {
+        memcpy(m.img, sb, 4096);
+    } else {
+        memcpy(m.img, "FATX", 4);
+        wr32le(m.img + 4, (uint32_t)SDL_GetTicksNS() ^ 0x5842534Du);
+        memset(m.img + 18, 0xFF, 4096 - 18);
+    }
+    SDL_free(sb);
+    /* 4 sectors of 4096 bytes a cluster, as a console formats a unit (the
+     * unit's own head says 32 of the 512 its device answers here: fatxfs
+     * and xemu found the folders past the root empty) */
+    wr32le(m.img + 8, 4);
+    wr32le(m.img + 12, 1);
+    wr16le(m.img + 0x1000, 0xFFF8);
+    if (mi_dir(&m, from, 0) != 1 || m.full) {
+        snprintf(rep.error, sizeof(rep.error), "the memory unit's files don't fit in 8 MB");
+        goto out;
+    }
+    if (!SDL_SaveFile(g_img, m.img, MU_IMG_BYTES)) {
+        snprintf(rep.error, sizeof(rep.error), "%s can't be written", g_img);
+        goto out;
+    }
+    rep.files = (int)(m.next - 2);      /* the blocks the dashboard counts used (not the root's) */
+    rep.ok = true;
+out:
+    if (from[0] && strcmp(from, mu)) {
+        empty_dir(tmp, 0);
+        SDL_RemovePath(tmp);
+    }
+    free(m.img);
+    free(r);
+    if (k) {
+        memset(k, 0, sizeof(*k));
+    }
+    free(k);
+    return rep;
+}
+
+/* ---- the image linked (#583): the one last brought in or made stays the
+ * unit's. The unit's folder and the image are compared with what they
+ * were at the last copy (mu.link beside mu.raw): the folder changed (a game
+ * saved) goes out to the image, the image changed (xemu wrote it) comes in,
+ * the newer of them when both did. xi_mu_sync, before a game starts and
+ * after it ends (no game has the unit's files open then). */
+
+typedef struct MuLink {
+    char img[1100];
+    uint64_t size, fp;
+    int64_t mtime;
+} MuLink;
+
+static void link_path(const char *hdd, char *out, size_t n)
+{
+    snprintf(out, n, "%s/../mu.link", hdd);
+}
+
+typedef struct FpWalk {
+    uint64_t h;
+    int64_t newest;
+    size_t base;
+    int depth;
+} FpWalk;
+
+static SDL_EnumerationResult SDLCALL fp_entry(void *ud, const char *dir, const char *name)
+{
+    FpWalk *w = ud;
+    char p[1400];
+    const size_t dl = strlen(dir);
+    snprintf(p, sizeof(p), "%s%s%s", dir, dl && (dir[dl - 1] == '/' || dir[dl - 1] == '\\') ? "" : "/", name);
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(p, &pi)) {
+        return SDL_ENUM_CONTINUE;
+    }
+    /* each entry's own hash, summed: the listing's order doesn't count */
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (const char *c = strlen(p) > w->base ? p + w->base : p; *c; c++) {
+        h = (h ^ (uint8_t)(*c == '\\' ? '/' : *c)) * 0x100000001B3ull;
+    }
+    h = (h ^ (uint64_t)pi.type) * 0x100000001B3ull;
+    if (pi.type == SDL_PATHTYPE_FILE) {
+        h = (h ^ pi.size) * 0x100000001B3ull;
+        h = (h ^ (uint64_t)pi.modify_time) * 0x100000001B3ull;
+    }
+    /* a folder's time too: a save deleted changes no file's */
+    if (pi.modify_time > w->newest) {
+        w->newest = pi.modify_time;
+    }
+    w->h += h;
+    if (pi.type == SDL_PATHTYPE_DIRECTORY && w->depth < 8) {
+        w->depth++;
+        SDL_EnumerateDirectory(p, fp_entry, w);
+        w->depth--;
+    }
+    return SDL_ENUM_CONTINUE;
+}
+
+/* the unit as a number (its files' names, sizes and times, its
+ * superblock's bytes: the name the dashboard gave it), and when it last
+ * changed */
+static uint64_t unit_fp(int64_t *newest)
+{
+    char mu[1300], raw[1300];
+    snprintf(mu, sizeof(mu), "%s/../mu", g_hdd);
+    snprintf(raw, sizeof(raw), "%s/../mu.raw", g_hdd);
+    FpWalk w = {0x84222325CBF29CE4ull, 0, strlen(mu), 0};
+    SDL_EnumerateDirectory(mu, fp_entry, &w);
+    size_t n = 0;
+    uint8_t *b = SDL_LoadFile(raw, &n);
+    for (size_t i = 0; b && i < n; i++) {
+        w.h = (w.h ^ b[i]) * 0x100000001B3ull;
+    }
+    SDL_free(b);
+    SDL_PathInfo pi;
+    if (SDL_GetPathInfo(raw, &pi) && pi.modify_time > w.newest) {
+        w.newest = pi.modify_time;
+    }
+    if (SDL_GetPathInfo(mu, &pi) && pi.modify_time > w.newest) {
+        w.newest = pi.modify_time;      /* (a title's folder deleted) */
+    }
+    if (newest) {
+        *newest = w.newest;
+    }
+    return w.h;
+}
+
+static bool link_read(const char *hdd, MuLink *l)
+{
+    char p[1200];
+    link_path(hdd, p, sizeof(p));
+    size_t n = 0;
+    char *t = SDL_LoadFile(p, &n);
+    if (!t) {
+        return false;
+    }
+    memset(l, 0, sizeof(*l));
+    unsigned long long size = 0, fp = 0;
+    long long mtime = 0;
+    for (char *line = t; line && *line;) {
+        char *e = strchr(line, '\n');
+        if (e) {
+            *e = 0;
+        }
+        if (!strncmp(line, "img=", 4)) {
+            snprintf(l->img, sizeof(l->img), "%s", line + 4);
+        } else {
+            sscanf(line, "size=%llu", &size);
+            sscanf(line, "mtime=%lld", &mtime);
+            sscanf(line, "fp=%llu", &fp);
+        }
+        line = e ? e + 1 : NULL;
+    }
+    SDL_free(t);
+    l->size = size;
+    l->mtime = mtime;
+    l->fp = fp;
+    return l->img[0] != 0;
+}
+
+/* g_img the unit's image from now on, as it and the unit are now */
+static void link_write(void)
+{
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(g_img, &pi)) {
+        return;
+    }
+    char p[1200], t[1400];
+    link_path(g_hdd, p, sizeof(p));
+    const int n = snprintf(t, sizeof(t), "img=%s\nsize=%llu\nmtime=%lld\nfp=%llu\n", g_img,
+                           (unsigned long long)pi.size, (long long)pi.modify_time,
+                           (unsigned long long)unit_fp(NULL));
+    if (n > 0 && n < (int)sizeof(t)) {
+        SDL_SaveFile(p, t, (size_t)n);
+    }
+}
+
+/* an image brought in: a blank one made from the unit it erased */
+static XiReport mu_import_link(void)
+{
+    XiReport rep = mu_import_do();
+    if (rep.ok && rep.erased) {
+        XiReport e = mu_export_do();
+        if (!e.ok) {
+            rep.ok = false;
+            snprintf(rep.error, sizeof(rep.error), "%s", e.error);
+        }
+    }
+    if (rep.ok) {
+        link_write();
+    }
+    return rep;
+}
+
+static void publish(const XiReport *rep)
+{
+    g_report = *rep;
+    SDL_SetAtomicInt(&g_have_report, 1);
+    SDL_SetAtomicInt(&g_running, 0);
+}
+
+static int mu_import_thread(void *arg)
+{
+    (void)arg;
+    const XiReport rep = mu_import_link();
+    publish(&rep);
+    return 0;
+}
+
+static int mu_export_thread(void *arg)
+{
+    (void)arg;
+    const XiReport rep = mu_export_do();
+    if (rep.ok) {
+        link_write();
+    }
+    publish(&rep);
+    return 0;
+}
+
+bool xi_mu_linked(const char *hdd, char *img, size_t n)
+{
+    MuLink l;
+    const bool ok = link_read(hdd, &l);
+    if (ok && img) {
+        snprintf(img, n, "%s", l.img);
+    }
+    return ok;
+}
+
+void xi_mu_unlink(const char *hdd)
+{
+    char p[1200];
+    link_path(hdd, p, sizeof(p));
+    SDL_RemovePath(p);
+}
+
+bool xi_mu_sync(const char *toml, const char *hdd, XiReport *out)
+{
+    if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
+        return false;
+    }
+    snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
+    snprintf(g_toml, sizeof(g_toml), "%s", toml ? toml : "");
+    MuLink l;
+    SDL_PathInfo pi;
+    bool did = false;
+    if (link_read(hdd, &l) && SDL_GetPathInfo(l.img, &pi) && pi.type == SDL_PATHTYPE_FILE) {
+        snprintf(g_img, sizeof(g_img), "%s", l.img);
+        int64_t newest = 0;
+        const uint64_t fp = unit_fp(&newest);
+        const bool img_new = pi.size != l.size || pi.modify_time != l.mtime, unit_new = fp != l.fp;
+        if (img_new || unit_new) {
+            /* both changed (the last run ended without its copy out): the
+             * one written last */
+            const bool in = img_new && (!unit_new || pi.modify_time > newest);
+            *out = in ? mu_import_link() : mu_export_do();
+            if (!in && out->ok) {
+                link_write();
+            }
+            did = true;
+        }
+    }
+    SDL_SetAtomicInt(&g_running, 0);
+    return did;
+}
+
+static void mu_start(const char *img, const char *toml, const char *hdd, SDL_ThreadFunction fn)
+{
+    if (!SDL_CompareAndSwapAtomicInt(&g_running, 0, 1)) {
+        return;
+    }
+    snprintf(g_img, sizeof(g_img), "%s", img);
+    snprintf(g_toml, sizeof(g_toml), "%s", toml ? toml : "");
+    snprintf(g_hdd, sizeof(g_hdd), "%s", hdd);
+    SDL_Thread *t = SDL_CreateThread(fn, "memory-unit", NULL);
+    if (t) {
+        SDL_DetachThread(t);
+    } else {
+        SDL_SetAtomicInt(&g_running, 0);
+    }
+}
+
+void xi_start_mu_import(const char *img, const char *toml, const char *hdd)
+{
+    mu_start(img, toml, hdd, mu_import_thread);
+}
+
+void xi_start_mu_export(const char *img, const char *toml, const char *hdd)
+{
+    mu_start(img, toml, hdd, mu_export_thread);
 }

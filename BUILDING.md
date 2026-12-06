@@ -11,6 +11,13 @@ folder beside the repository:
   build/       build trees
 ```
 
+The shader presets (the CRT filter's and the video signal's, `shaders/`) run
+through librashader, a library loaded at run time from beside the executable;
+the build copies it there from `deps/librashader`. On Windows
+`tools/fetch_deps.sh` downloads its release's DLL. No Linux build of it is
+published: `tools/fetch_deps.sh` builds it from source when Rust's `cargo` is
+installed (https://rustup.rs), and without it the build simply has no presets.
+
 The executable is built from the `xbased` target and named `xbased`.
 
 ## Windows (x64)
@@ -99,8 +106,8 @@ sudo apt install git clang lld cmake ninja-build pkg-config python3 zlib1g-dev \
 Then:
 
 ```bash
-git clone https://github.com/crazyriddler/xbased
-cd xbased
+git clone https://github.com/kiequoo/xbased-arm64
+cd xbased-arm64
 # Initialise the FEX fork (the arm64 CPU backend) and its required submodules:
 git submodule update --init external/fex
 git -C external/fex submodule update --init \
@@ -121,9 +128,48 @@ Snapdragon 8 Elite (Oryon, ARMv9.2-a) can take `-DHAKUX_ARCH=armv9-a`.
 states go to `~/.local/share/xbased` (or beside the executable when a
 `portable.txt` is there).
 
+## Xbox Series X|S (Developer Mode)
+
+The Xbox build is the Windows one built as a UWP app (`-DXBASED_UWP=ON`), from the
+same sources: the settings that make no sense on the console are left out at
+compile time (`XBASED_UWP`), and `native/compat/uwp` holds what the app container
+needs (its files through the FromApp functions, the runs as app restarts, the
+downloads through the system's HTTP). It links against prebuilt parts in
+`XBASED_UWP_DEPS` (`../deps/uwp` by default):
+
+```
+deps/uwp/
+  sdl3uwp/x/   the SDL3-uwp release (https://github.com/XboxEmulationHub/SDL3-uwp), unpacked
+  out/         SDL3.dll, vulkan_dzn.dll, dxil.dll and their licenses, for the package
+```
+
+`vulkan_dzn.dll` is Mesa's Dozen (Vulkan over Direct3D 12) built with clang for an
+app container: it imports only the system's API sets, VCRUNTIME140_APP and
+`d3d12`/`dxgi` at run time. `dxil.dll` is DirectXShaderCompiler's DXIL signer.
+
+```bash
+cmake -S native -B ../build/uwp -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DXBASED_UWP=ON
+cmake --build ../build/uwp --target xbased
+```
+
+To make the package in `../dist` (PowerShell, the Windows SDK's makeappx and
+signtool), signed with a certificate whose subject is `CN=xbased`:
+
+```powershell
+tools\release\package_xbox.ps1 -Cert <your .pfx>
+```
+
+`docs/XBOX.md` explains how to install it on the console.
+
 ## Options
 
 | CMake option | Default | Meaning |
 | --- | --- | --- |
 | `NC_DEPS` | `../deps` | where the third-party sources are |
-| `XBASED_LTO` | `OFF` | link-time optimization |
+| `XBASED_LTO` | `ON` | ThinLTO in Release builds |
+| `XBASED_UWP` | `OFF` | the Xbox Series X\|S build (a UWP app, Developer Mode) |
+| `XBASED_UWP_DEPS` | `../deps/uwp` | the Xbox build's prebuilt parts |
+| `XBASED_DEVCTL` | `OFF` | Windows: the development tools' control of a run (never in a release) |
+| `XBASED_DIAG` | `OFF` | the run's statistics and traces, for investigating a game (never in a release) |
+| `XBASED_CPU_DIAG` | `OFF` | the translator's diagnostics (never in a release) |

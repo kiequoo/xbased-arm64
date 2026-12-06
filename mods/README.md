@@ -70,6 +70,17 @@ A record whose comment has `[-]` in it is left out, as the patcher leaves it
 off. Why a patch isn't offered is in `xbased.log`. Many shared patches were
 never tested; one that breaks a game is turned off in Mods & patches.
 
+xbased ships the Xbox Magic Patches collection, gathered and converted to
+`.JMP` by Jay (github.com/JayYardley/Xbox-Magic-Patches-by-Jay): 658
+widescreen, 720p, 480i, 60 fps and other patches for 416 games, each in
+its game's folder (`mods/<TITLE ID>/`) under its own file name, which names
+its kind, its region and its author, as its `author=` line does. They are all
+off until turned on, offered only on the executables they fit, and most were
+never tested here or by their authors on every release. Two version lines
+were corrected (Half-Life 2's title ID, written with seven digits, and
+NASCAR Thunder 2002's, after the word TitleID), and six patches for no
+retail disc were left out (prototypes, Chihiro, the dashboards).
+
 ## Mods (`mod.txt`, `files/`)
 
 ```

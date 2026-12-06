@@ -45,6 +45,12 @@ void cfg_remove_value(Config *c, const char *key, const char *val);
  * covers/): beside the executable (Windows, or a portable.txt there), else
  * the user's data folder (Linux: ~/.local/share/xbased). Ends in a separator. */
 const char *cfg_data_dir(void);
+#ifdef XBASED_UWP
+/* Makes the folder dir if it is not there, once a run: the same folder asked
+ * again later is not looked at (it was made, or was there: on the Xbox each
+ * look is a slow call through the broker). */
+bool cfg_make_dir(const char *dir);
+#endif
 /* The global settings' file: xbased.ini in the data folder, or the one the
  * command line named (-c, --config: XBASED_CONFIG, which the game's process
  * and the runs after it inherit). */
@@ -59,5 +65,11 @@ const char *cfg_exe_dir(void);
 /* Runs a helper program (curl, tar) to its end, with no window of its own
  * (a console's, on Windows); true when it exits with 0. */
 bool cfg_run(const char *const *args);
+#ifdef XBASED_UWP
+/* url's body into the file to (true for an HTTP 2xx answer within max_s
+ * seconds, redirects followed): the system's HTTP (an app on the Xbox
+ * starts no programs, curl among them). accept: an Accept header, or NULL. */
+bool cfg_fetch(const char *url, const char *to, int max_s, const char *accept);
+#endif
 
 #endif

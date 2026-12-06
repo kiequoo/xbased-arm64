@@ -1,10 +1,9 @@
 # xbased native core on Windows x64 (MinGW-w64 clang, MSYS2 CLANG64).
 #
-# No FEX: the guest CPU is cpu/cpu_x86.cpp, which translates the title's
-# x86-32 code to x86-64 with Zydis (its decoder and encoder), from
-# NC_DEPS/zydis (v4.1.1). xxhash comes from NC_DEPS/xxhash (v0.8.3), the
-# header FEX's copy is on Android. SDL3 is added here, before the APU and the
-# front end link it.
+# The guest CPU is cpu/cpu_x86.cpp, which translates the title's x86-32
+# code to x86-64 with Zydis (its decoder and encoder), from NC_DEPS/zydis.
+# xxhash comes from NC_DEPS/xxhash. SDL3 is added here, before the APU and
+# the front end link it.
 set(NC_DEPS "${CMAKE_CURRENT_LIST_DIR}/../../../deps" CACHE PATH "native core third-party sources (tools/fetch_deps.sh)")
 
 set(ZYDIS_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
@@ -24,7 +23,7 @@ set(NC_XXHASH_DIR "${NC_DEPS}/xxhash")
 # code adds no base to guest addresses. Pointer arithmetic on that null base
 # is the core's everyday business: no optimization may assume otherwise.
 add_compile_options(-fno-delete-null-pointer-checks -msse4.1 -mpopcnt -g1)
-add_compile_definitions(_GNU_SOURCE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 NC_DESKTOP=1)
+add_compile_definitions(_GNU_SOURCE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 add_link_options(-Wl,--high-entropy-va -Wl,--dynamicbase -static)
 # POSIX headers the core includes that MinGW doesn't have (compat/win), for
 # the core's own targets only (nc_win_compat, at the end of CMakeLists.txt):
@@ -37,10 +36,48 @@ function(nc_win_compat)
   endforeach()
 endfunction()
 
-set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-set(SDL_STATIC ON CACHE BOOL "" FORCE)
-set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-add_subdirectory("${NC_DEPS}/SDL3" sdl3 EXCLUDE_FROM_ALL)
+# The Xbox Series X|S build (Developer Mode: a UWP app, cmake -DXBASED_UWP=ON):
+# the same sources in a packaged app's container, SDL3 from the SDL3-uwp
+# release (its CoreWindow, controllers and audio), the GPU through Mesa's
+# Dozen (Vulkan on Direct3D 12, vulkan_dzn.dll in the package) and the
+# container's file and memory functions (compat/uwp). XBASED_UWP_DEPS holds
+# them: sdl3uwp/ (the release unpacked), vulkan_dzn.dll and dxil.dll.
+option(XBASED_UWP "the Xbox (UWP, Developer Mode) build" OFF)
+set(XBASED_UWP_DEPS "${NC_DEPS}/uwp" CACHE PATH "the UWP build's prebuilt parts (SDL3-uwp, Dozen)")
+# Dozen's workarounds (hw/xbox/hle: XBASED_DOZEN): the Xbox build's, and a
+# desktop build's that runs Dozen to test the console's GPU path here
+option(XBASED_DOZEN "Dozen's workarounds in a desktop build (tests of the Xbox's GPU path)" OFF)
+if(XBASED_UWP OR XBASED_DOZEN)
+  add_compile_definitions(XBASED_DOZEN=1)
+endif()
+if(XBASED_UWP)
+  add_compile_definitions(XBASED_UWP=1)
+  # SDL_CreateThread without _beginthreadex: SDL3-uwp refuses it, and its
+  # headers take this build (the desktop's API family) for a desktop one
+  add_compile_definitions(SDL_BeginThreadFunction=NULL SDL_EndThreadFunction=NULL)
+  add_link_options(-Wl,--appcontainer)     # (as MSVC's /APPCONTAINER marks a UWP app)
+  add_library(SDL3::SDL3 SHARED IMPORTED GLOBAL)
+  set_target_properties(SDL3::SDL3 PROPERTIES
+    IMPORTED_LOCATION "${XBASED_UWP_DEPS}/sdl3uwp/x/bin/SDL3.dll"
+    IMPORTED_IMPLIB "${XBASED_UWP_DEPS}/sdl3uwp/x/lib/SDL3.lib"
+    INTERFACE_INCLUDE_DIRECTORIES "${XBASED_UWP_DEPS}/sdl3uwp/x/include")
+  # memcpy and the rest from VCRUNTIME140_APP (compat/uwp/vcruntime140_app.def),
+  # linked before the C library
+  set(NC_UWP_VCRT_DEF "${CMAKE_CURRENT_SOURCE_DIR}/compat/uwp/vcruntime140_app.def")
+  set(NC_UWP_VCRT "${CMAKE_CURRENT_BINARY_DIR}/libvcruntime140_app.a")
+  find_program(NC_DLLTOOL NAMES llvm-dlltool dlltool REQUIRED)
+  execute_process(COMMAND "${NC_DLLTOOL}" -m i386:x86-64 -d "${NC_UWP_VCRT_DEF}" -l "${NC_UWP_VCRT}"
+    RESULT_VARIABLE nc_rc)
+  if(NOT nc_rc EQUAL 0)
+    message(FATAL_ERROR "the VCRUNTIME140_APP import library wasn't made")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NC_UWP_VCRT_DEF}")
+else()
+  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+  set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+  set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${NC_DEPS}/SDL3" sdl3 EXCLUDE_FROM_ALL)
+endif()

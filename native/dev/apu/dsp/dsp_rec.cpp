@@ -12,6 +12,9 @@
  * DMA starting) go back to the interpreter word by word.
  */
 #include <cstddef>
+#ifdef XBASED_UWP
+#include "native/core/jit_mem.h"
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -52,7 +55,7 @@ typedef ZydisRegister Reg;
 const Reg rAX = ZR(RAX), rCX = ZR(RCX), rDX = ZR(RDX), rBX = ZR(RBX), rSP = ZR(RSP), rBP = ZR(RBP),
           rSI = ZR(RSI), rDI = ZR(RDI), r8 = ZR(R8), r9 = ZR(R9), r10 = ZR(R10), r11 = ZR(R11),
           r12 = ZR(R12), r13 = ZR(R13), r14 = ZR(R14), r15 = ZR(R15);
-const Reg eAX = ZR(EAX), eCX = ZR(ECX), eDX = ZR(EDX), eSI = ZR(ESI), eDI = ZR(EDI), eBP = ZR(EBP),
+const Reg eAX = ZR(EAX), eCX = ZR(ECX), eDX = ZR(EDX), eSI = ZR(ESI), eDI = ZR(EDI),
           r8d = ZR(R8D), r9d = ZR(R9D), r10d = ZR(R10D), r11d = ZR(R11D), r12d = ZR(R12D),
           r13d = ZR(R13D);
 const Reg AL = ZR(AL), CL = ZR(CL), DL = ZR(DL);
@@ -100,7 +103,6 @@ int mode_of(const dsp_core_t *c) { return scale_of(c->registers[DSP_REG_SR]) | (
 
 int ROFF(int i) { return (int)(offsetof(dsp_core_t, registers) + 4 * (unsigned)i); }
 const int OFF_PC = offsetof(dsp_core_t, pc);
-const int OFF_IDLE = offsetof(dsp_core_t, is_idle);
 const int OFF_XRAM = offsetof(dsp_core_t, xram);
 const int OFF_YRAM = offsetof(dsp_core_t, yram);
 const int OFF_MIX = offsetof(dsp_core_t, mixbuffer);
@@ -198,6 +200,9 @@ struct Rec {
     DSPState *dsp = nullptr;
     uint8_t *buf = nullptr, *p = nullptr, *end = nullptr;
     size_t size = 0;
+#ifdef XBASED_UWP
+    NcJit jit {};                    /* buf's code (core/jit_mem.h: W^X on the Xbox) */
+#endif
     void *entry[8][DSP_PRAM_SIZE];   /* cold: A and B from memory (mode_of) */
     void *warm[8][DSP_PRAM_SIZE];    /* A and B in r12/r13 already */
     uint8_t la_cand[0x10000];
@@ -221,17 +226,13 @@ struct Rec {
     void reset();
     void scan();
     void *compile(uint32_t pc, int mode);
+#ifdef XBASED_UWP
+    void *compile_in(uint32_t pc, int mode);
+#endif
     bool clean() const;
 };
 
 extern "C" {
-/* the compiled code goes on (after a fallback, a native stack op, a loop's
- * end): the state is one it runs in */
-static bool h_resume_ok(Ctx *x)
-{
-    return x->rec->clean();
-}
-
 static bool h_write_x(Ctx *x, uint32_t a, uint32_t v)
 {
     dsp_core_t *c = &x->rec->dsp->core;
@@ -333,7 +334,15 @@ static void *h_link(Ctx *x, uint8_t *site)
     if (e && site) {
         dsp_core_t *c = &x->rec->dsp->core;
         void *w = x->rec->warm[mode_of(c)][c->pc];
+#ifdef XBASED_UWP
+        if (w) {
+            nc_jit_writable(&x->rec->jit, site, 4);
+            patch_rel32(site, w);
+            nc_jit_executable(&x->rec->jit);
+        }
+#else
         if (w) patch_rel32(site, w);
+#endif
     }
     return e;
 }
@@ -727,7 +736,6 @@ Ins decode(const dsp_core_t *c, uint32_t pc, const uint8_t *la_cand)
     case T_MOVEP_EA: case T_MOVEP_QQ: case T_MOVEP_REG: {
         /* a peripheral and a register or memory (emu_movep_23, _x_qq, _0):
          * a write to one may start a DMA or end the frame, out there */
-        const bool W = (w >> 15) & 1;
         in.kind = K_MOVEP;
         in.fr = F_ALL;
         in.touch = 3;
@@ -2620,11 +2628,15 @@ struct Gen {
 
 void *alloc_exec(size_t size)
 {
+#ifdef XBASED_UWP
+    return nc_jit_alloc(size);
+#else
 #ifdef _WIN32
     return VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
 #else
     void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? nullptr : p;
+#endif
 #endif
 }
 
@@ -2643,9 +2655,16 @@ bool Rec::init()
     init_tkinds();
     size = 8u << 20;
     buf = (uint8_t *)alloc_exec(size);
+#ifdef XBASED_UWP
+    if (!buf || !nc_jit_manage(&jit, buf, size)) {
+        return false;
+    }
+    nc_jit_writable(&jit, buf, 4096);
+#else
     if (!buf) {
         return false;
     }
+#endif
     end = buf + size;
     ctx.rec = this;
     ctx.patch_site = nullptr;
@@ -2674,6 +2693,9 @@ bool Rec::init()
         return false;
     }
     code_base = a.p + 16;
+#ifdef XBASED_UWP
+    nc_jit_executable(&jit);
+#endif
     reset();
     return true;
 }
@@ -2730,7 +2752,19 @@ static uint64_t compile_cap_ns()
     return (uint64_t)cap;
 }
 
+#ifdef XBASED_UWP
+/* (what it wrote executable before it runs) */
 void *Rec::compile(uint32_t pc0, int mode)
+{
+    void *e = compile_in(pc0, mode);
+    nc_jit_executable(&jit);
+    return e;
+}
+
+void *Rec::compile_in(uint32_t pc0, int mode)
+#else
+void *Rec::compile(uint32_t pc0, int mode)
+#endif
 {
     if (pc0 >= DSP_PRAM_SIZE) return nullptr;
     if (entry[mode][pc0]) return entry[mode][pc0];
@@ -2743,6 +2777,9 @@ void *Rec::compile(uint32_t pc0, int mode)
     if (end - p < 64 * 1024) {
         reset();
     }
+#ifdef XBASED_UWP
+    nc_jit_writable(&jit, p, std::min<size_t>((size_t)(end - p), 256u << 10));
+#endif
     const dsp_core_t *c = &dsp->core;
 
     /* the block: on to a branch, a DO end, or 64 instructions */
@@ -2963,16 +3000,14 @@ extern "C" bool dsp_rec_available(DSPState *dsp)
     return rec_of(dsp) != nullptr;
 }
 
-extern "C" void dsp_rec_invalidate(DSPState *dsp)
-{
-    dsp->core.pram_gen++;
-}
-
 extern "C" void dsp_rec_destroy(DSPState *dsp)
 {
     Rec *r = (Rec *)dsp->rec;
     if (!r) return;
     if (r->buf) free_exec(r->buf, r->size);
+#ifdef XBASED_UWP
+    nc_jit_forget(&r->jit);
+#endif
     delete r;
     dsp->rec = nullptr;
 }
@@ -3109,7 +3144,7 @@ uint32_t fz_word(Rng &g, uint32_t pc, uint32_t len, uint32_t *w2, int *nw)
         const uint32_t d = g.below(2), r3 = 2 + g.below(6), q3 = 2 + g.below(6);
         switch (g.below(16)) {
         case 0: return 0x014082 | (g.below(64) << 8) | (d << 3) | g.below(2);  /* or/eor #xx */
-        case 1: *nw = 2; *w2 = g.next() & 0xffffff; return 0x0140cb & ~8u | (d << 3); /* eor #xxxx */
+        case 1: *nw = 2; *w2 = g.next() & 0xffffff; return (0x0140cb & ~8u) | (d << 3); /* eor #xxxx */
         case 2: return 0x0c1e80 | (g.below(2) << 6) | (g.below(32) << 1) | d;   /* lsl/lsr #ii */
         case 3: return 0x0c1e10 | (g.below(2) << 5) | (r3 << 1) | d;            /* lsl/lsr S */
         case 4: return 0x0c1e40 | (g.below(2) << 5) | (g.below(2) << 4) | (r3 << 1) | d; /* asl/asr S1,S2 */

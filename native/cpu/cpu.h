@@ -1,9 +1,10 @@
 /*
- * xbased native core — the guest CPU (FEXCore, fork branch hakuX).
+ * xbased native core — the guest CPU (the x86-32 to x86-64 translator,
+ * cpu/cpu_x86.cpp).
  *
- * C interface to the JIT for the rest of the core. One CPU runs the guest;
- * privileged and system instructions come back through a system-op callback
- * (FEX system mode), with the guest frame available through the accessors.
+ * C interface to it for the rest of the core. One CPU runs the guest;
+ * privileged and system instructions come back through a system-op callback,
+ * with the guest frame available through the accessors.
  */
 #ifndef NATIVE_CPU_CPU_H
 #define NATIVE_CPU_CPU_H
@@ -14,10 +15,10 @@
 extern "C" {
 #endif
 
-/* Same order as x86 encodings and FEX's register file. */
+/* Same order as x86 encodings. */
 enum { NC_EAX, NC_ECX, NC_EDX, NC_EBX, NC_ESP, NC_EBP, NC_ESI, NC_EDI };
 
-/* Mirrors FEXCore::Core::SystemOpKind (checked in cpu.cpp). */
+/* What a system op hands back to the core (cpu_x86.cpp). */
 enum NcSysOp {
     NC_SYSOP_NONE = 0,
     NC_SYSOP_IN,
@@ -140,12 +141,6 @@ void nc_cpu_invalidate(NcCpu *cpu, uint32_t va, uint32_t len);
  * invalidate its translations from a fault). */
 bool nc_cpu_on_own_thread(NcCpu *cpu);
 
-/* At the end of a system op: the first time the running thread's x87 control
- * word selects single precision, FEX's reduced x87 starts rounding to it
- * (translations made from now on) and every translation so far is dropped;
- * true that once. Titles that never select it keep the plain reduced x87. */
-bool nc_cpu_x87_single_check(NcCpu *cpu);
-
 /* From any host thread: the guest leaves with NC_SYSOP_INTERRUPT at the start
  * of its next block (or the next system op sees it pending). */
 void nc_cpu_request_interrupt(NcCpu *cpu);
@@ -158,10 +153,6 @@ uint64_t nc_cpu_host_cycles(void);
  * left out), and setting it (a savestate's: the count goes on from there). */
 uint64_t nc_cpu_guest_cycles(NcCpu *cpu);
 void nc_cpu_guest_cycles_set(NcCpu *cpu, uint64_t ticks);
-/* Whether a thread selected x87 single precision (nc_cpu_x87_single_check),
- * and selecting it again in a new run (a savestate's). */
-bool nc_cpu_x87_single(NcCpu *cpu);
-void nc_cpu_x87_single_restore(NcCpu *cpu);
 /* Inside a system op: the request was taken. */
 void nc_frame_clear_interrupt(NcFrame *f);
 /* Inside an NC_SYSOP_HOOK: the hooked instruction at EIP runs next time. */
@@ -192,35 +183,46 @@ bool nc_cpu_sample_pc(NcCpu *cpu, uintptr_t host_pc, uint32_t *eip);
  * makes the guest run from it when the signal handler returns. */
 NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext);
 void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext);
-/* The faulting access was a write (a data abort's WnR). */
+#ifdef XBASED_UWP
+/* the code written since it last ran executable again (core/jit_mem.h:
+ * W^X on the Xbox), before a fault's handler goes back to it */
+void nc_cpu_code_ready(void);
+#endif
+/* The faulting access was a write (the front end's exception handler noted it). */
 bool nc_cpu_fault_is_write(const void *ucontext);
 
+#if defined(__aarch64__)
+/* At the end of a system op: the first time the running thread's x87 control
+ * word selects single precision, FEX's reduced x87 starts rounding to it
+ * (translations made from now on) and every translation so far is dropped;
+ * true that once. Titles that never select it keep the plain reduced x87. */
+bool nc_cpu_x87_single_check(NcCpu *cpu);
+/* Whether a thread selected x87 single precision (nc_cpu_x87_single_check),
+ * and selecting it again in a new run (a savestate's). */
+bool nc_cpu_x87_single(NcCpu *cpu);
+void nc_cpu_x87_single_restore(NcCpu *cpu);
 /* A SIGBUS (si_code code) in translated guest code: an atomic access the host
  * can't make at that alignment (a locked x86 instruction at an address its
  * size doesn't divide), done by FEX's unaligned-access handler, which moves
  * the faulting context's PC past it. True if handled. */
 bool nc_cpu_unaligned_fault(NcCpu *cpu, int code, void *ucontext);
-
 /* A fault in the call-ret shadow stack's guard pages (unbalanced guest
  * CALL/RET, e.g. across guest thread switches): resets its pointer in the
  * faulting context (a ucontext_t *) as FEX's front ends do. True if handled. */
 bool nc_cpu_callret_fault(NcCpu *cpu, uintptr_t fault_addr, void *ucontext);
+#endif /* __aarch64__ */
 
-#if defined(__x86_64__) /* the x86-64 translator (Windows, Linux) */
 /* Windows (cpu_x86.cpp): the front end's exception handler notes whether
  * the access was a write before it hands the CONTEXT to the core; whether a
  * host pc is in the translator's code; the one CPU. */
 void nc_cpu_fault_note_write(int write);
 /* A fault's host pc (ucontext: the exception's CONTEXT). */
 uintptr_t nc_cpu_context_pc(const void *ucontext);
-bool nc_cpu_in_code(NcCpu *cpu, uintptr_t pc);
-NcCpu *nc_cpu_current(void);
 /* The profile (XBASED_PROF) from now, for secs seconds. */
 void nc_cpu_prof_start(unsigned secs);
 /* Builds made with NC_CPU_DIAG (the tests' cputest; never a release): the
  * translation buffer's size, to reach its flush with a small program. */
 void nc_cpu_set_code_limit(NcCpu *cpu, size_t bytes);
-#endif
 
 #ifdef __cplusplus
 }

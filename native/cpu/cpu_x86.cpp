@@ -1,7 +1,6 @@
 /*
- * xbased native core â€” the guest CPU on x86-64 hosts (Windows): a dynamic
- * translator from the title's x86-32 code to x86-64, behind the same
- * interface as the FEX embedding (cpu.h).
+ * xbased native core — the guest CPU (cpu.h) on x86-64 hosts (Windows,
+ * Linux): a dynamic translator from the title's x86-32 code to x86-64.
  *
  * The guest's 4 GiB live at host address 0 (core/vm_win.c), so a guest
  * address is a host address: translated instructions keep their guest
@@ -16,17 +15,19 @@
  * control flow ends a block and goes through the dispatcher or a chained
  * jump; FS-relative accesses add the KPCR's address (FS's base is fixed);
  * privileged and system instructions, the kernel calls' INT 0x3F and hooked
- * addresses leave to the core's system-op callback, as FEX's system mode
- * did; RDTSC runs on the host's TSC scaled to the Xbox's 733 MHz.
+ * addresses leave to the core's system-op callback; RDTSC runs on the host's TSC scaled to the Xbox's 733 MHz.
  *
- * Interrupt requests from other threads protect a poll page that every
- * block reads at its start: the fault (vectored exception handler) turns
- * the block's start into an NC_SYSOP_INTERRUPT exit. The x87 runs native,
- * at the precision the title's control word selects, so FEX's reduced-x87
- * switches have nothing to do here.
+ * Every block reads a byte at its start through the poll pointer: an
+ * interrupt request from another thread points it at a page no access is
+ * allowed to, and the fault (vectored exception handler) turns the block's
+ * start into an NC_SYSOP_INTERRUPT exit. The x87 runs native,
+ * at the precision the title's control word selects.
  */
 #include "native/cpu/cpu.h"
 #include "native/cpu/x64asm.h"
+#ifdef XBASED_UWP
+#include "native/core/jit_mem.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -145,8 +146,10 @@ struct L1Entry {
 #define L1_BITS 16
 #define L1_SIZE (1u << L1_BITS)
 
-#define REGION_POLL   0
-#define REGION_L1     0x1000
+#define REGION_POLL   0               /* the poll's page, readable */
+#define REGION_POLL_TRAP 0x1000       /* ... a page of no access: an interrupt requested */
+#define REGION_POLL_PTR  0x2000       /* ... the poll pointer: one of the two */
+#define REGION_L1     0x3000
 #define REGION_STUBS  (REGION_L1 + L1_SIZE * sizeof(L1Entry))
 #define STUBS_SIZE    0x10000
 #define REGION_CODE   (REGION_STUBS + STUBS_SIZE)
@@ -157,9 +160,13 @@ struct NcCpu {
     NcCpuConfig cfg {};
     uint32_t fs_base = 0;
     uint8_t *region = nullptr;
-    volatile uint8_t *poll = nullptr;
+    volatile uint8_t *poll = nullptr, *poll_trap = nullptr;
+    volatile uint8_t *volatile *poll_ptr = nullptr;
     L1Entry *l1 = nullptr;
     uint8_t *code_begin = nullptr, *code_end = nullptr, *code_p = nullptr;
+#ifdef XBASED_UWP
+    NcJit jit {};               /* the stubs and the code (jit_mem.h: W^X on the Xbox) */
+#endif
     /* stubs */
     uint8_t *s_enter = nullptr, *s_restore = nullptr, *s_exit = nullptr, *s_sysop = nullptr;
     uint8_t *s_lookup = nullptr, *s_dispatch = nullptr, *s_dispatch_rip = nullptr, *s_hlt = nullptr;
@@ -176,7 +183,6 @@ struct NcCpu {
     std::vector<Block *> graveyard;                     /* dead, freed at the next flush */
     NcFrame *frame = nullptr;
     DWORD thread_id = 0;
-    volatile LONG poll_armed = 0;
     PVOID veh = nullptr;
     uint64_t translated = 0, flushes = 0;
     ZydisDecoder dec {};
@@ -324,7 +330,21 @@ static void call_abs(Asm &a, const void *fn)
 extern "C" uint8_t *nc_x86_sysop_entry(NcFrame *f);
 extern "C" uint8_t *nc_x86_lookup_entry(NcFrame *f);
 
+#ifdef XBASED_UWP
+static bool build_stubs_in(NcCpu *cpu);
+
 static bool build_stubs(NcCpu *cpu)
+{
+    nc_jit_writable(&cpu->jit, cpu->region + REGION_STUBS, STUBS_SIZE);
+    const bool ok = build_stubs_in(cpu);
+    nc_jit_executable(&cpu->jit);
+    return ok;
+}
+
+static bool build_stubs_in(NcCpu *cpu)
+#else
+static bool build_stubs(NcCpu *cpu)
+#endif
 {
     Asm a(cpu->region + REGION_STUBS, cpu->region + REGION_STUBS + STUBS_SIZE);
     static const ZydisRegister callee[8] = {ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_RDI,
@@ -1417,6 +1437,16 @@ static void flush_all(NcCpu *cpu)
     nc_log("xbased-native", "cpu: translation buffer flushed (%llu so far)", (unsigned long long)cpu->flushes);
 }
 
+#ifdef XBASED_UWP
+/* a jump in code already made, set to target (W^X: its page writable
+ * till the next return to the code) */
+static void repatch(NcCpu *cpu, uint8_t *rel32, const void *target)
+{
+    nc_jit_writable(&cpu->jit, rel32, 4);
+    patch_rel32(rel32, target);
+}
+
+#endif
 static void link_block(NcCpu *cpu, Block *b)
 {
     if (g_smc_check) {
@@ -1426,7 +1456,11 @@ static void link_block(NcCpu *cpu, Block *b)
         Exit &e = b->exits[i];
         auto it = cpu->blocks.find(e.target);
         if (it != cpu->blocks.end() && !it->second->dead) {
+#ifdef XBASED_UWP
+            repatch(cpu, e.rel32, it->second->code);
+#else
             patch_rel32(e.rel32, it->second->code);
+#endif
         }
         cpu->incoming[e.target].push_back({b, i});
     }
@@ -1437,7 +1471,11 @@ static void link_block(NcCpu *cpu, Block *b)
     if (in != cpu->incoming.end()) {
         for (auto &site : in->second) {
             if (!site.first->dead) {
+#ifdef XBASED_UWP
+                repatch(cpu, site.first->exits[site.second].rel32, b->code);
+#else
                 patch_rel32(site.first->exits[site.second].rel32, b->code);
+#endif
             }
         }
     }
@@ -1456,7 +1494,11 @@ static void kill_block(NcCpu *cpu, Block *b)
      * translation of what was just replaced: the incoming list below skips
      * sites in dead blocks. Through the stub the dispatcher finds the new. */
     for (Exit &e : b->exits) {
+#ifdef XBASED_UWP
+        repatch(cpu, e.rel32, e.stub);
+#else
         patch_rel32(e.rel32, e.stub);
+#endif
     }
     if (b->bypass) {
         cpu->bypass.erase(b->eip);
@@ -1469,7 +1511,11 @@ static void kill_block(NcCpu *cpu, Block *b)
         for (auto &site : in->second) {
             if (!site.first->dead) {
                 Exit &e = site.first->exits[site.second];
+#ifdef XBASED_UWP
+                repatch(cpu, e.rel32, e.stub);
+#else
                 patch_rel32(e.rel32, e.stub);
+#endif
             }
         }
     }
@@ -1485,12 +1531,17 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass)
     b->eip = eip;
     b->bypass = bypass;
     b->code = cpu->code_p;
+#ifdef XBASED_UWP
+    /* (a block of 256 instructions and its exits' stubs: well under it) */
+    nc_jit_writable(&cpu->jit, cpu->code_p, std::min<size_t>((size_t)(cpu->code_end - cpu->code_p), 128u << 10));
+#endif
     Translator t {cpu, Asm(cpu->code_p, cpu->code_end - 4096), b, eip, {}};
     Asm &a = t.a;
 
-    /* the interrupt poll: a load from the poll page, flags untouched */
+    /* the interrupt poll: a load through the poll pointer, flags untouched */
     if (!bypass) {
-        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R11B), A((const void *)cpu->poll, 1)});
+        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R11), A((const void *)cpu->poll_ptr, 8)});
+        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R11B), M(ZYDIS_REGISTER_R11, 0, 1)});
     }
 
     const unsigned max_insns = 256;
@@ -1900,37 +1951,64 @@ extern "C" uint8_t *nc_x86_sysop_entry(NcFrame *f)
         }
     }
     if ((op == NC_SYSOP_OTHER || op == NC_SYSOP_INTO) && emulate(cpu, f)) {
+#ifdef XBASED_UWP
+        uint8_t *next = next_for(cpu, f);
+        nc_jit_executable(&cpu->jit);
+        return next;
+#else
         return next_for(cpu, f);
+#endif
     }
     if (!cpu->cfg.sysop(cpu->cfg.opaque, f, op, size)) {
         nc_log("xbased-native", "cpu: unhandled system op %d at %08x", (int)op, (uint32_t)f->rip);
         abort();
     }
+#ifdef XBASED_UWP
+    /* (the system op may have invalidated code: the kernel's protection
+     * changes, a module loaded) */
+    uint8_t *next = next_for(cpu, f);
+    nc_jit_executable(&cpu->jit);
+    return next;
+}
+
+extern "C" uint8_t *nc_x86_lookup_entry(NcFrame *f)
+{
+    uint8_t *next = next_for(f->cpu, f);
+    nc_jit_executable(&f->cpu->jit);
+    return next;
+}
+
+/* The code written since it last ran, executable again (jit_mem.h): before
+ * a fault's handler resumes the code (the fault may have invalidated some) */
+extern "C" void nc_cpu_code_ready(void)
+{
+    if (g_cpu) {
+        nc_jit_executable(&g_cpu->jit);
+    }
+#else
     return next_for(cpu, f);
 }
 
 extern "C" uint8_t *nc_x86_lookup_entry(NcFrame *f)
 {
     return next_for(f->cpu, f);
+#endif
 }
 
 /* --------------------------------------------------------- the poll */
 
-/* The page's protection and poll_armed change together: a request (any
- * thread) and the fault's disarming (the vCPU's) racing left the flag set
- * over a readable page, and no interrupt cut into guest code again (a
- * title spinning on its push buffer's space then waited forever). */
-static SRWLOCK g_poll_lock = SRWLOCK_INIT;
-
+/* Armed, the poll pointer points at the page of no access: one store, from
+ * any thread. A request sets the frame's interrupt_pending first and the
+ * fault's disarming comes before the interrupt exit reads it, so a request
+ * racing the disarming is taken by that exit, or arms the poll again (one
+ * exit more, nothing pending). The page's protection changed instead
+ * (VirtualProtect, each time a system call and a TLB flush on every core
+ * the process ran on) cost a request ~4 us on its thread and the fault as
+ * much again on the vCPU's: 007 Everything or Nothing's ~140 trap
+ * interrupts a frame, 1.3 ms of it (#429). */
 static void poll_arm(NcCpu *cpu, bool on)
 {
-    AcquireSRWLockExclusive(&g_poll_lock);
-    if (cpu->poll_armed != (LONG)on) {
-        DWORD old;
-        VirtualProtect((void *)cpu->poll, 0x1000, on ? PAGE_NOACCESS : PAGE_READONLY, &old);
-        cpu->poll_armed = on;
-    }
-    ReleaseSRWLockExclusive(&g_poll_lock);
+    __atomic_store_n(cpu->poll_ptr, on ? cpu->poll_trap : cpu->poll, __ATOMIC_SEQ_CST);
 }
 
 static Block *block_at_host(NcCpu *cpu, uintptr_t pc)
@@ -1967,12 +2045,13 @@ static LONG CALLBACK poll_handler(PEXCEPTION_POINTERS ep)
     NcCpu *cpu = g_cpu;
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (!cpu || er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2 ||
-        (uintptr_t)er->ExceptionInformation[1] - (uintptr_t)cpu->poll >= 0x1000) {
+        (uintptr_t)er->ExceptionInformation[1] - (uintptr_t)cpu->poll_trap >= 0x1000) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     CONTEXT *ctx = ep->ContextRecord;
     Block *b = block_at_host(cpu, ctx->Rip);
     poll_arm(cpu, false);
+    ctx->R11 = (DWORD64)(uintptr_t)cpu->poll;   /* the load again reads the readable page */
     InterlockedIncrement64(&g_poll_faults);
     if (!b) {
         InterlockedIncrement64(&g_poll_lost);
@@ -2089,9 +2168,9 @@ extern "C" void nc_context_set_eip(NcCpuContext *c, uint32_t eip)
     Saved(c).rip = eip;
 }
 
-/* NcCpuState keeps FEX's layout: flags[] one byte per EFLAGS bit (FEX's
- * flag array is indexed by bit), the x87 stack's eight 80-bit registers in
- * mm[] (16 bytes each), FSW in flags[40..41]. */
+/* NcCpuState's layout (the savestates'): flags[] one byte per EFLAGS bit
+ * (indexed by bit), the x87 stack's eight 80-bit registers in mm[] (16
+ * bytes each), FSW in flags[40..41]. */
 extern "C" void nc_context_export(const NcCpuContext *c, NcCpuState *st)
 {
     const SavedState &s = Saved(c);
@@ -2152,15 +2231,25 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
     cpu->fs_base = fs_base;
     ZydisDecoderInit(&cpu->dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
 
+#ifdef XBASED_UWP
+    cpu->region = (uint8_t *)nc_jit_alloc(REGION_SIZE);
+    if (!cpu->region || !nc_jit_manage(&cpu->jit, cpu->region + REGION_STUBS, REGION_SIZE - REGION_STUBS)) {
+#else
     cpu->region = (uint8_t *)VirtualAlloc(nullptr, REGION_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     if (!cpu->region) {
-        nc_log("xbased-native", "cpu: no translation buffer (%lu)", GetLastError());
+#endif
+        nc_log("xbased-native", "cpu: no translation buffer (%lu)", (unsigned long)GetLastError());
         delete cpu;
         return nullptr;
     }
     cpu->poll = cpu->region + REGION_POLL;
+    cpu->poll_trap = cpu->region + REGION_POLL_TRAP;
+    cpu->poll_ptr = (volatile uint8_t *volatile *)(cpu->region + REGION_POLL_PTR);
+    *cpu->poll_ptr = cpu->poll;
     DWORD old;
     VirtualProtect((void *)cpu->poll, 0x1000, PAGE_READONLY, &old);
+    VirtualProtect((void *)cpu->poll_trap, 0x1000, PAGE_NOACCESS, &old);
+    VirtualProtect((void *)cpu->poll_ptr, 0x1000, PAGE_READWRITE, &old);
     cpu->l1 = (L1Entry *)(cpu->region + REGION_L1);
     cpu->code_begin = cpu->code_p = cpu->region + REGION_CODE;
     cpu->code_end = cpu->region + REGION_SIZE;
@@ -2430,6 +2519,9 @@ extern "C" void nc_cpu_run(NcCpu *cpu, const NcCpuContext *c)
 #endif
     nc_frame_load(f, c);
     f->next_code = (uint64_t)(uintptr_t)next_for(cpu, f);
+#ifdef XBASED_UWP
+    nc_jit_executable(&cpu->jit);
+#endif
     reinterpret_cast<void (*)(NcFrame *)>(cpu->s_enter)(f);
 }
 
@@ -2477,19 +2569,12 @@ extern "C" void nc_cpu_set_code_limit(NcCpu *cpu, size_t bytes)
 }
 #endif
 
-extern "C" bool nc_cpu_x87_single_check(NcCpu *cpu)
-{
-    return false; /* the host's x87 rounds as the control word says */
-}
-
 extern "C" void nc_cpu_request_interrupt(NcCpu *cpu)
 {
     NcFrame *f = cpu->frame;
     __atomic_store_n(&f->interrupt_pending, 1u, __ATOMIC_RELEASE);
     InterlockedIncrement64(&g_int_requests);
-    if (!cpu->poll_armed) {
-        poll_arm(cpu, true);
-    }
+    poll_arm(cpu, true);
 }
 
 extern "C" void nc_cpu_cycle_offset_add(NcCpu *cpu, uint64_t ticks)
@@ -2510,15 +2595,6 @@ extern "C" uint64_t nc_cpu_guest_cycles(NcCpu *cpu)
 extern "C" void nc_cpu_guest_cycles_set(NcCpu *cpu, uint64_t ticks)
 {
     cpu->frame->cycle_offset = rdtsc_now() - ticks;
-}
-
-extern "C" bool nc_cpu_x87_single(NcCpu *cpu)
-{
-    return false;
-}
-
-extern "C" void nc_cpu_x87_single_restore(NcCpu *cpu)
-{
 }
 
 extern "C" void nc_frame_clear_interrupt(NcFrame *f)
@@ -2642,28 +2718,8 @@ extern "C" void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext)
     ctx->R15 = (DWORD64)f;
 }
 
-extern "C" bool nc_cpu_unaligned_fault(NcCpu *cpu, int code, void *ucontext)
-{
-    return false; /* x86 hosts do unaligned atomics */
-}
-
-extern "C" bool nc_cpu_callret_fault(NcCpu *cpu, uintptr_t fault_addr, void *ucontext)
-{
-    return false; /* no call-ret shadow stack */
-}
-
-/* Whether a host pc is translated code (the front end's fault reports). */
-extern "C" bool nc_cpu_in_code(NcCpu *cpu, uintptr_t pc)
-{
-    return cpu && pc >= (uintptr_t)cpu->region && pc < (uintptr_t)cpu->region + REGION_SIZE;
-}
-
 extern "C" uintptr_t nc_cpu_context_pc(const void *ucontext)
 {
     return (uintptr_t)static_cast<const CONTEXT *>(ucontext)->Rip;
 }
 
-extern "C" NcCpu *nc_cpu_current(void)
-{
-    return g_cpu;
-}

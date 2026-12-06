@@ -49,6 +49,7 @@ static struct {
     uint32_t r[KV_REGS];
     uint32_t w[KV_REGS / 32];           /* written (bit per register) */
     uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
+    bool volumes_dark;                  /* the title's shadow volumes write no colour (hle_kelvin_title) */
 } g_kv;
 
 static bool state_method(uint32_t m)
@@ -177,7 +178,7 @@ static void tss(uint32_t *t, unsigned s)
     t[TSS_COLORSIGN] = filt & 0xF0000000u;
     t[TSS_BORDERCOLOR] = R(b + 0x24);
     t[TSS_COLORKEYCOLOR] = R(0x0AE0 + 4 * s);           /* SET_COLOR_KEY_COLOR */
-    /* SET_TEXTURE_SET_BUMP_ENV_MAT 00 01 11 10 (the NV2A's order, as LLE
+    /* SET_TEXTURE_SET_BUMP_ENV_MAT 00 01 11 10 (the NV2A's order, as xemu
      * takes it), SCALE, OFFSET, where written; the stage keeps 00 01 10 11.
      * Read as 00 01 10 11, D3D's 0.5 x identity was (0.5, 0, 0.5, 0): every
      * offset along u, by du + dv, and Burnout 3's lake and Fable's water
@@ -235,7 +236,7 @@ void hle_kelvin_state(HleCmdState *st)
     if (W(0x09C0) || W(0x09C4)) {
         /* SET_FOG_PARAMS as pushed (Conker's meshes: their own fog): the
          * NV2A's linear factor is p0 - 1 + p1 d, exp / exp2 take the density
-         * from p1 (D3D's encoding, as LLE decodes it). The back end's fog
+         * from p1 (D3D's encoding, as xemu decodes it). The back end's fog
          * takes start / end / density: the parameters go back to those. */
         float p0, p1, st, en, dens;
         uint32_t r0 = R(0x09C0), r1 = R(0x09C4);
@@ -296,6 +297,29 @@ void hle_kelvin_state(HleCmdState *st)
     if (W(0x1D78)) {                    /* SET_ZMIN_MAX_CONTROL: ZCLAMP_EN (bits 4..7) CLAMP */
         st->zclamp = ((R(0x1D78) >> 4) & 0xF) == 1;
     }
+    /* Sonic Riders' cutscenes (#591): a character's shadow volume is drawn
+     * twice, a stencil test NOT_EQUAL 0xFF counting the faces in front of
+     * the ground (INCR_WRAP, then DECR_WRAP), and a screen quad darkens
+     * what is left at 0xFF by 30 %. The volumes' own colour is lit grey at
+     * alpha 1 with blending and every channel written, as the methods say
+     * (xemu and the Xbox 360's emulator draw the same opaque grey disc):
+     * the GameCube version shows the darkened ground only, and so do the
+     * races' volumes (blend ZERO, ONE). The volumes write the stencil
+     * alone here. */
+    if (g_kv.volumes_dark && rs[RS_STENCILENABLE] && rs[RS_STENCILFUNC] == 0x205 &&
+        (rs[RS_STENCILPASS] == 0x8507 || rs[RS_STENCILPASS] == 0x8508)) {
+        rs[RS_COLORWRITEENABLE] = 0;
+    }
+}
+
+void hle_kelvin_title(uint32_t title_id, const char *name)
+{
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+    }
+    g_kv.volumes_dark = title_id == 0x53450087u || strstr(low, "sonic riders") != NULL;
+    g_kv.sgen++;
 }
 
 /* ---- savestates (pb/pbstate.h) ------------------------------------------------------ */

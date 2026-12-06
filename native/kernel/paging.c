@@ -23,6 +23,7 @@
  * doesn't have first looks at the tables (nc_paging_fault).
  */
 #include "native/kernel/kernel.h"
+#include "native/core/mmio.h"
 
 #include <stdlib.h>
 
@@ -161,16 +162,6 @@ void nc_paging_flush(NcKernel *k)
     }
 }
 
-/* The kernel's page tables through their self-map: the PTEs at 0xC0000000,
- * the directory at 0xC0300000. The core keeps no tables there, so a page of
- * that window reads as one with nothing present. Xbox Music Mixer walks the
- * tables of the memory it runs in ring 3 to mark them user-accessible (U/S
- * in each present PTE, then INVLPG): it finds no entry to change, and the
- * flat model lets ring 3 at that memory anyway. Before, its first read of
- * the directory was a page fault it doesn't handle. */
-#define SELFMAP_VA  0xC0000000u
-#define SELFMAP_END 0xC0400000u
-
 bool nc_paging_fault(NcKernel *k, uint32_t va)
 {
     if (g_pd_pa != UINT32_MAX) {
@@ -179,17 +170,104 @@ bool nc_paging_fault(NcKernel *k, uint32_t va)
             return true;
         }
     }
-    if (va >= SELFMAP_VA && va < SELFMAP_END) {
-        const uint32_t pa = nc_vm_alloc_phys(k->vm, NC_PAGE, 0, k->vm->ram_size);
-        if (pa != UINT32_MAX) {
-            memset(k->vm->ram + pa, 0, NC_PAGE);
-            nc_vm_map(k->vm, va & ~(NC_PAGE - 1), pa, NC_PAGE);
-            nc_log("xbased-native", "paging: the page tables' self-map read at %08x: a page with nothing present",
-                   va);
-            return nc_vm_phys(k->vm, va) != UINT32_MAX;
-        }
-    }
     return false;
+}
+
+/* The kernel's page tables through their self-map: the PTEs at 0xC0000000,
+ * the directory at 0xC0300000. The core keeps no tables, so the window is a
+ * device whose entries are made from the guest's mapping when they are read:
+ * a PDE for each 4 MiB with a page mapped (4 MiB pages for RAM at 0x80000000,
+ * as the Xbox kernel maps it), a PTE for each mapped page, writable unless
+ * the title made it read-only and reachable from ring 3, as the flat model
+ * lets ring 3 reach any page. Xbox Music Mixer runs its media decoders in
+ * ring 3: it grants their pages to ring 3 (U/S in each present PTE, then
+ * INVLPG) and checks every pointer the ring-3 code hands back against the
+ * tables (a 4 KiB page, present, U/S). Its tables read as empty (a page
+ * with nothing present), every check failed and no song played ("Unable to
+ * load track", #560). Stores change nothing: what a title sets there is
+ * what the window already reads. */
+#define SELFMAP_VA   0xC0000000u
+#define SELFMAP_SIZE 0x400000u
+#define SELFMAP_DIR  0xC0000u   /* the directory's first entry, in entries from SELFMAP_VA */
+#define ENTRY_4K     0x067u     /* present, writable, user, accessed, dirty */
+#define ENTRY_4M     0x1E3u     /* present, writable, accessed, dirty, 4 MiB, global */
+
+static bool ram_view(const NcVm *vm, uint32_t va)
+{
+    return va >= 0x80000000u && va - 0x80000000u < vm->ram_size;
+}
+
+/* Entry n of the window: the PTE of page n, the directory's from SELFMAP_DIR on. */
+static uint32_t selfmap_entry(const NcVm *vm, uint32_t n)
+{
+    if (n - SELFMAP_DIR < 1024) {
+        const uint32_t i = n - SELFMAP_DIR, va = i << 22;
+        if (i == SELFMAP_VA >> 22) {
+            return ENTRY_4K & ~0x4u; /* the window itself */
+        }
+        if (ram_view(vm, va)) {
+            return (va - 0x80000000u) | ENTRY_4M;
+        }
+        for (uint32_t p = va / NC_PAGE; p < va / NC_PAGE + 1024; p++) {
+            if (vm->pte[p] & NC_PTE_VALID) {
+                return ENTRY_4K; /* its table at 0: no title reads tables through the RAM view */
+            }
+        }
+        return 0;
+    }
+    const uint32_t va = n * NC_PAGE, pa = nc_vm_phys(vm, va);
+    if (pa == UINT32_MAX || ram_view(vm, va)) {
+        return 0;
+    }
+    return pa | (nc_vm_guest_ro_has(vm, va) ? ENTRY_4K & ~0x2u : ENTRY_4K);
+}
+
+static uint64_t selfmap_read(void *opaque, uint32_t off, unsigned size)
+{
+    const NcVm *vm = ((NcKernel *)opaque)->vm;
+    uint64_t v = 0;
+    for (unsigned b = 0; b < size && off + b < SELFMAP_SIZE; b++) {
+        const uint32_t at = off + b;
+        v |= (uint64_t)((selfmap_entry(vm, at / 4) >> (8 * (at % 4))) & 0xFFu) << (8 * b);
+    }
+    return v;
+}
+
+static void selfmap_write(void *opaque, uint32_t off, uint64_t value, unsigned size)
+{
+    const uint64_t now = selfmap_read(opaque, off, size);
+    const uint64_t mask = size >= 8 ? UINT64_MAX : (1ull << (8 * size)) - 1;
+    static unsigned s_told;
+    if (((now ^ value) & mask) && s_told < 4) {
+        s_told++;
+        nc_log("xbased-native", "paging: a store of %llx to the page tables' self-map at %08x (it reads %llx): left as it was",
+               (unsigned long long)(value & mask), SELFMAP_VA + off, (unsigned long long)now);
+    }
+}
+
+/* A title's own directory with an entry for the window keeps it (its tables
+ * map it, nc_paging_fault). */
+static bool selfmap_owns(void *opaque, uint32_t off)
+{
+    const NcKernel *k = opaque;
+    return g_pd_pa == UINT32_MAX ||
+           !(nc_rd32(k->vm->ram + g_pd_pa + 4 * ((SELFMAP_VA + off) >> 22)) & PTE_PRESENT);
+}
+
+void nc_paging_init(NcKernel *k)
+{
+    static NcMmioDev dev = {
+        .name = "page tables",
+        .base = SELFMAP_VA,
+        .size = SELFMAP_SIZE,
+        .read = selfmap_read,
+        .write = selfmap_write,
+        .owns = selfmap_owns,
+    };
+    if (!dev.opaque) {
+        dev.opaque = k;
+        nc_mmio_register(&dev);
+    }
 }
 
 /* ---------------------------------------------------------- savestates */
@@ -266,6 +344,16 @@ bool nc_page_state_load(NcRd *r, unsigned v)
             return false;
         }
         memcpy(g_pt_applied[t.pde], t.pte, sizeof(t.pte));
+    }
+    /* A state from before the self-map was a device has a page of nothing
+     * present there: it goes, for the window's reads. */
+    NcKernel *k = nc_state_kernel();
+    for (uint32_t va = SELFMAP_VA; va < SELFMAP_VA + SELFMAP_SIZE && !r->fail; va += NC_PAGE) {
+        const uint32_t pa = nc_vm_phys(k->vm, va);
+        if (pa != UINT32_MAX && !(g_pd_applied[va >> 22] & PTE_PRESENT)) {
+            unmap(k, va, NC_PAGE);
+            nc_vm_free_phys(k->vm, pa, NC_PAGE);
+        }
     }
     return !r->fail;
 }

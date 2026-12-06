@@ -2,6 +2,9 @@
  * xbased front end — settings files (config.h).
  */
 #include "native/app/ui/config.h"
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 
 #include <SDL3/SDL.h>
 #include <dirent.h>
@@ -9,9 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#ifndef _WIN32
 #include <unistd.h>
-#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -112,9 +113,9 @@ bool cfg_save(const Config *c)
     if (!f) {
         return false;
     }
-    /* the header (xbased's earlier one becomes xbased's) */
+    /* the header: the file's own comments, or xbased's */
     const char *head = "# xbased options, one a line (the command line's come after and win)\n";
-    fputs(c->comments[0] && strncmp(c->comments, "# hakuX options", 15) ? c->comments : head, f);
+    fputs(c->comments[0] ? c->comments : head, f);
     for (int i = 0; i < c->n; i++) {
         if (c->flag[i]) {
             fprintf(f, "%s\n", c->key[i]);
@@ -355,7 +356,12 @@ const char *cfg_data_dir(void)
     const char *exe = cfg_exe_dir();
     char probe[1100];
     snprintf(probe, sizeof(probe), "%sportable.txt", exe);
-#ifdef _WIN32
+#if defined(XBASED_UWP)
+    /* the Xbox: the app's own folder on the console (LocalState), the
+     * USB drive left to the games */
+    (void)probe;
+    snprintf(dir, sizeof(dir), "%s", uwp_local_dir());
+#elif defined(_WIN32)
     /* Portable: the exe's folder, if it can be written. Program Files, a
      * read-only copy or Windows' controlled folder access (Desktop,
      * Documents) let nothing be created there: the hdd, a game's cache and
@@ -454,3 +460,36 @@ bool cfg_run(const char *const *args)
     return code == 0;
 #endif
 }
+
+#ifdef XBASED_UWP
+bool cfg_make_dir(const char *dir)
+{
+    /* the folders made this run: asked again, nothing is done (each make is
+     * a slow call through the broker, and a screen of covers asked for one
+     * at every picture) */
+    static SDL_SpinLock lock;
+    static char made[8][1100];
+    static int next;
+    SDL_LockSpinlock(&lock);
+    for (int i = 0; i < 8; i++) {
+        if (!strcmp(made[i], dir)) {
+            SDL_UnlockSpinlock(&lock);
+            return true;
+        }
+    }
+    SDL_UnlockSpinlock(&lock);
+    if (!SDL_CreateDirectory(dir)) {
+        return false;
+    }
+    SDL_LockSpinlock(&lock);
+    snprintf(made[next], sizeof(made[next]), "%s", dir);
+    next = (next + 1) % 8;
+    SDL_UnlockSpinlock(&lock);
+    return true;
+}
+
+bool cfg_fetch(const char *url, const char *to, int max_s, const char *accept)
+{
+    return uwp_http_get(url, to, max_s, accept);
+}
+#endif

@@ -28,7 +28,23 @@ static void file_name(const char *name, char *out, size_t n)
     }
 }
 
-#ifdef _WIN32
+#if defined(XBASED_UWP)
+/* the Xbox: no desktop to put one on (Settings hides the action) */
+bool sc_make(const char *name, const char *game, const char *icon_png, const char *icon_ico, char *where,
+             size_t n)
+{
+    (void)name;
+    (void)game;
+    (void)icon_png;
+    (void)icon_ico;
+    (void)file_name;
+    if (where && n) {
+        where[0] = 0;
+    }
+    return false;
+}
+
+#elif defined(_WIN32)
 #define COBJMACROS
 #include <windows.h>
 #include <objbase.h>

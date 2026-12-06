@@ -128,6 +128,8 @@ extern int16_t g_apu_frame6[256][6];
  * it at the high watermark). Returns the callback's size in bytes (the
  * device's, or the request's). */
 int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake);
+/* Before it: 5.1 on a stereo or mono device turned to the APU's stereo */
+void apu_out_fit_channels(void);
 /* the bytes queued */
 int apu_out_queued(void);
 /* the most bytes one callback asked for, past the device's first fills */

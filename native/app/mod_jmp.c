@@ -67,6 +67,31 @@ static long hex_line(const char *s, uint8_t *out)
     return half < 0 ? n : -1;
 }
 
+/* the HTML the collections' notes carry for their web page: <br> and <hr>
+ * as spaces, <b> and <i> (and their ends) out */
+static void notes_tags(char *s)
+{
+    for (char *p = s; (p = strchr(p, '<'));) {
+        const char *q = p + 1 + (p[1] == '/');
+        size_t n = 0;
+        while (n < 3 && isalpha((unsigned char)q[n])) {
+            n++;
+        }
+        if (!n || q[n] != '>') {
+            p++;
+            continue;
+        }
+        const bool gap = (n == 2 && (!strncasecmp(q, "br", 2) || !strncasecmp(q, "hr", 2)));
+        const size_t tag = (size_t)(q + n + 1 - p);
+        if (gap) {
+            *p++ = ' ';
+            memmove(p, p + tag - 1, strlen(p + tag - 1) + 1);
+        } else {
+            memmove(p, p + tag, strlen(p + tag) + 1);
+        }
+    }
+}
+
 static uint8_t *hex_dup(const char *s, uint32_t *n)
 {
     const long k = hex_line(s, NULL);
@@ -222,10 +247,7 @@ static bool jmp_parse(const char *path, Jmp *j)
                 version_line(v, &j->info.title_id, j->crcs, &j->ncrc);
             } else if (!strcasecmp(k, "notes")) {
                 snprintf(j->info.notes, sizeof(j->info.notes), "%s", v);
-                for (char *b; (b = strstr(j->info.notes, "<br>"));) {
-                    *b = ' ';
-                    memmove(b + 1, b + 4, strlen(b + 4) + 1);
-                }
+                notes_tags(j->info.notes);
             } else if (!strcasecmp(k, "author")) {
                 snprintf(j->info.author, sizeof(j->info.author), "%s", v);
             } else if (!strcasecmp(k, "region")) {

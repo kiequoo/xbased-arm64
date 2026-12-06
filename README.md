@@ -4,13 +4,18 @@
 
 <p align="center">
   <b>The original Xbox, on your PC.</b><br>
-  xbased is an original Xbox emulator for Windows and Linux.<br>
-  Free and open source, with a console-style dashboard.
+  xbased is an original Xbox emulator for Windows, Linux and Xbox Series X|S.<br>
+  It's free and open source, and it comes with a dashboard that looks like a console.
 </p>
 
 <p align="center">
-  <b>New:</b> the official website, <a href="https://xbased-emu.com"><b>xbased-emu.com</b></a>, with the downloads, the
+  The official website, <a href="https://xbased-emu.com"><b>xbased-emu.com</b></a>, has the downloads, the
   compatibility list and your own game reports (<a href="https://github.com/crazyriddler/xbased/issues/369">announcement</a>).
+</p>
+
+<p align="center">
+  <b>New</b> · xbased now runs on the Xbox Series X and Series S in Developer Mode
+  (<a href="https://github.com/crazyriddler/xbased/issues/570">announcement</a>, <a href="docs/XBOX.md">install guide</a>).
 </p>
 
 <p align="center">
@@ -18,6 +23,7 @@
   <a href="https://github.com/crazyriddler/xbased/releases/latest"><img src="https://img.shields.io/github/v/release/crazyriddler/xbased?style=for-the-badge&color=6fd12a&labelColor=0b1a06&label=download" alt="Download"></a>
   <img src="https://img.shields.io/badge/Windows-x64-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=windows&logoColor=white" alt="Windows x64">
   <img src="https://img.shields.io/badge/Linux-AppImage-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=linux&logoColor=white" alt="Linux AppImage">
+  <a href="docs/XBOX.md"><img src="https://img.shields.io/badge/Xbox_Series_X%7CS-Developer_Mode-6fd12a?style=for-the-badge&labelColor=0b1a06" alt="Xbox Series X|S in Developer Mode"></a>
   <img src="https://img.shields.io/badge/Vulkan-renderer-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=vulkan&logoColor=white" alt="Vulkan">
   <a href="COPYING"><img src="https://img.shields.io/badge/license-GPL--3.0-6fd12a?style=for-the-badge&labelColor=0b1a06" alt="GPL-3.0"></a>
 </p>
@@ -45,6 +51,16 @@
 
 ---
 
+<table align="center">
+<tr>
+<td align="center">
+<b>Support xbased</b><br>
+<sub>xbased is free and always will be. It takes many hours every week. If you enjoy it and want to help, you can leave a small tip on Ko-fi. It's completely optional and doesn't unlock anything. Every version is the same for everyone.</sub><br><br>
+<a href="https://ko-fi.com/crazyriddler"><img src="https://img.shields.io/badge/Ko--fi-support_xbased-6fd12a?style=for-the-badge&labelColor=0b1a06&logo=kofi&logoColor=white" alt="Support xbased on Ko-fi"></a>
+</td>
+</tr>
+</table>
+
 <!-- trailer -->
 https://github.com/user-attachments/assets/bf62adff-002a-4dc6-9b28-eee775181646
 
@@ -53,23 +69,26 @@ https://github.com/user-attachments/assets/bf62adff-002a-4dc6-9b28-eee775181646
 
 ---
 
-**xbased** runs original Xbox games on a PC with a reimplemented Xbox kernel,
-a high-level NV2A renderer on Vulkan and an accurate MCPX audio core, behind a
-console-style front end of its own.
-No BIOS, MCPX ROM or hard-disk image is needed.
+**xbased** plays original Xbox games on a PC, and on an Xbox Series X|S in
+Developer Mode. It reimplements the Xbox kernel
+and renders the NV2A graphics at a high level on Vulkan, the MCPX audio is
+emulated accurately, and everything runs from a dashboard of its own made to
+feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 ## Download
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.2.11-windows-x64.zip` | Unzip anywhere and run `xbased.exe`. Portable: everything stays in its folder. |
-| **Linux** (x86-64) | `xbased-1.2.11-x86_64.AppImage` | `chmod +x` it and run. Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Windows** 10/11 (x64) | `xbased-1.2.33-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Linux** (x86-64) | `xbased-1.2.33-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.2.33-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
-Get them from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
+You can get all three from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
-**Requirements:** a GPU with Vulkan 1.1 or newer (1.3 recommended), a CPU with
-SSE4.1, and your own game images (ISO / XISO) dumped from discs you own.
-xbased doesn't include any copyrighted Xbox software.
+You'll need a graphics card with Vulkan 1.1 or newer (1.3 works best), a CPU
+with SSE4.1 and your own game images (ISO or XISO) dumped from discs you own.
+xbased doesn't include any copyrighted Xbox software. On the Xbox you need the
+console in Developer Mode and a USB drive for your games.
 
 ## Features
 
@@ -78,48 +97,52 @@ xbased doesn't include any copyrighted Xbox software.
 <td width="50%" valign="top">
 
 ### Like a console
-- **Console-style dashboard**: an animated green orb, drifting hexagons, 3D
-  transitions and navigation sounds.
-- **Gamepad, keyboard or mouse** everywhere; button prompts follow the device
-  you're using.
-- **Borderless full screen by default**, any resolution, ultrawide or portrait,
-  any DPI. On a 144 or 165 Hz monitor without G-Sync or FreeSync, full screen
-  can switch to the monitor's highest mode that's a multiple of 60 Hz
-  (Settings › Video › Full screen refresh), so every frame shows for the same
-  time.
-- **Overscan and crop**: hide a game's borders all round, or its sides and its
-  top and bottom apart, globally or per game; what's cut stays cut, also
-  beside a 4:3 picture.
-- **Exit from the gamepad**, with a confirmation.
-- **Automatic updates**: a new release is offered as xbased starts and
-  installs itself (Settings › Interface turns the check off and on).
+- The dashboard is made to feel like a console, with 3D transitions and
+  navigation sounds between its screens.
+- Everything works with a gamepad, the keyboard or the mouse, and the button
+  prompts change to match the one you're using.
+- It runs in borderless full screen by default, at any resolution and DPI,
+  on ultrawide and portrait screens too. On a 144 or 165 Hz monitor without
+  G-Sync or FreeSync, full screen can switch to the monitor's highest mode
+  that's a multiple of 60 Hz (Settings › Video › Full screen refresh), so
+  every frame stays on screen for the same time.
+- Overscan and crop hide a game's borders all round, or its sides and its top
+  and bottom separately, for all games or for one. What's cut stays cut,
+  also beside a 4:3 picture.
+- You can quit from the gamepad, and it asks you to confirm first.
+- When a new release comes out, xbased offers it as it starts and installs it
+  by itself. You can turn the check off in Settings › Interface.
 
 </td>
 <td width="50%" valign="top">
 
 ### Your library
-- **Automatic box art** and the discs' own title icons.
-- **Big libraries**: hundreds of games across many folders and drives load
-  in the background (a counter shows how many so far) and are playable as
-  they come; the list is back at once the next time.
-- **Search and filters**: by name, publisher, year and region, typed on the
-  keyboard or on an on-screen keyboard with the gamepad. Order by name
-  (numbers first, then A to Z), publisher or year, and jump between letters
-  with the triggers (Z and C on the keyboard).
-- **Three views**: large covers, small covers or icons with names (the View
-  button or V).
-- **Favorites and the last played first**, each one can be turned off.
-- **A page per game**: play, load a state, settings, patches, controls; rename
-  it, pick your own cover image, hide it, or make a **desktop shortcut** that
-  starts it straight away (handy for Steam and other front ends).
-- **Disc images**: ISO, XISO and **CHD** (`chdman createdvd` or `createcd`).
-- **Extracted games**: a folder with the game's `default.xbe` and its files
-  plays as the disc, and shows in the library like an image.
-- **Memory manager**: your games' saves with their icons; export, import and
-  delete.
-- **Import from xemu**: xemu's saves copied in and re-signed so games accept
+- Box art downloads by itself, and the discs' own title icons show up too.
+- Big libraries with hundreds of games across many folders and drives load in
+  the background. A counter shows how many have come in, you can play them
+  as they appear, and the next time the list is back at once.
+- You can search and filter by name, publisher, year and region, typing on the
+  keyboard or on an on-screen keyboard with the gamepad. The list can be
+  sorted by name (numbers first, then A to Z), publisher or year, and the
+  triggers jump between letters (Z and C on the keyboard).
+- There are three views, with large covers, small covers or icons with names.
+  The View button or V switches between them.
+- Favorites and the games you played last come first, and you can turn off
+  either one.
+- Each game has its own page where you can play, load a state, change its
+  settings, patches and controls, rename it, pick your own cover, hide it or
+  make a **desktop shortcut** that starts it straight away. That's handy for
+  Steam and other front ends.
+- It plays ISO, XISO and **CHD** images (made with `chdman createdvd` or
+  `createcd`).
+- A folder with a game's `default.xbe` and its files plays like the disc and
+  shows up in the library like an image.
+- The memory manager shows your games' saves with their icons, and lets you
+  export, import and delete them.
+- It can bring in your saves from xemu and sign them again so the games accept
   them (Memory, Y).
-- **Broad compatibility** with many games, inherited from hakuX.
+- Many games play from start to finish, and the compatibility list on the
+  website shows how each one runs.
 
 </td>
 </tr>
@@ -127,38 +150,48 @@ xbased doesn't include any copyrighted Xbox software.
 <td valign="top">
 
 ### Picture
-- **Internal resolution** up to 8x, aspect ratio (Auto follows the game's
-  own widescreen choice), widescreen and video modes.
-- **Hybrid shaders**: a new shader is drawn at once while its own builds in
-  the background, so games don't stutter compiling.
-- **Interface in 4:3** for bezels and frame shaders over a 4:3 picture.
-- **FXAA** and **anisotropic filtering** up to 16x.
-- **Upscaling**: bilinear or AMD FSR 1.
-- **CRT filters**: soft scanlines, a classic TV, an arcade monitor.
-- Every setting **global or per game**.
+- The internal resolution goes up to 8x. You can also set the aspect ratio,
+  where Auto follows the game's own widescreen choice, and the widescreen and
+  video modes.
+- Hybrid shaders draw a new shader right away while its exact version builds in
+  the background, so games don't stutter while shaders compile.
+- The interface can stay in 4:3, for bezels and frame shaders around a 4:3
+  picture.
+- There's FXAA and anisotropic filtering up to 16x.
+- Upscaling can be bilinear or AMD FSR 1.
+- Downsampling averages the high-resolution picture back down to the console's
+  own resolution (or 2x or 4x), which smooths the edges and keeps the
+  original look.
+- The CRT filters include soft scanlines, a classic TV, an arcade monitor and
+  RetroArch's CRT Guest Advanced, Lottes and Geom shaders. There's also
+  Blur Busters' CRT beam simulator for 120, 180 and 240 Hz displays, and your
+  own `.slangp` presets work too ([shaders/README.md](shaders/README.md)).
+- The video signal can look like NTSC composite, S-Video, PAL composite or RF,
+  on its own or under any CRT filter.
+- Every setting can apply to all games or to one.
 
 </td>
 <td valign="top">
 
 ### Patches & mods
-- **Per-game patches**: 60/120 fps, widescreen, fixes and cheats, toggled per
-  game. Over 160 widescreen, 60 fps and 480p patches ship with it, plus a
-  widescreen database for 90 games that finds its patterns in your disc's
-  executable.
-- **Cheats for 500 games**: the Xbox scene's cheat files (.etm, .xbtf)
-  come with xbased and their options show up in each game's Mods & patches.
-  Add your own to `cheats/<TITLE ID>/`.
-- **Frame rate per game**: Original, up to 30, up to 60, up to 120 or
-  unlocked, where the game allows it (anything but Original can break a
-  game). Games with no frame cap of their own (they swap without waiting for
-  the screen) keep the console's 60 at Original. An unlocked game is held to
-  your monitor's refresh rate by default, never under 60 (Settings › Video ›
-  Uncapped games' limit).
-- **Downloaded content and title updates** copied into
-  `hdd/Partition1/TDATA/<title id>/` are signed for xbased as the game starts.
-- **Add your own**: drop the IPS patches shared online into
-  `mods/<TITLE ID>/` and they show up in the game's menu
-  ([MODS.md](mods/README.md)).
+- Each game can have its own patches for 60 or 120 fps, widescreen, fixes and
+  cheats, and you turn each one on or off. More than 160 widescreen, 60 fps
+  and 480p patches come built in, along with a widescreen database for 90
+  games that finds its patterns in your disc's executable.
+- The Xbox scene's cheat files (.etm and .xbtf) for 500 games come with
+  xbased, and their options show up in each game's Mods & patches. You can
+  add your own to `cheats/<TITLE ID>/`.
+- The frame rate can be set per game to Original, up to 30, up to 60, up to
+  120 or unlocked, where the game allows it. Anything other than Original can
+  break a game. Games that don't limit their own frame rate (they swap
+  without waiting for the screen) keep the console's 60 at Original. An
+  unlocked game is held to your monitor's refresh rate by default, and never
+  under 60 (Settings › Video › Uncapped games' limit).
+- Downloaded content and title updates you copy into
+  `hdd/Partition1/TDATA/<title id>/` are signed for xbased when the game
+  starts.
+- IPS patches shared online go in `mods/<TITLE ID>/`, and they show up in
+  the game's menu ([MODS.md](mods/README.md)).
 
 </td>
 </tr>
@@ -166,39 +199,47 @@ xbased doesn't include any copyrighted Xbox software.
 <td valign="top">
 
 ### Save states & in-game menu
-- **10 save-state slots per game**, with pictures.
-- **In-game menu** with F1, or **Back + Start** / the **Guide** button on a
-  gamepad: states, settings, controls, restart, back to the dashboard.
-- **Shortcuts**: F5 quick save, F8 quick load, Tab fast forward, F2 pause,
-  F12 screenshot, F11 full screen; all configurable, with Ctrl, Alt or Shift
-  too, and on the controller as Guide or Back plus a button, the touchpad
-  or Share.
+- Every game gets **10 save state slots**, each with a picture of where you
+  saved.
+- The in-game menu opens with F1, or with **Back + Start** or the **Guide**
+  button on a gamepad. From there you can use states, settings and controls,
+  the game's own controls too, restart the game or go back to the dashboard.
+  A game started from a shortcut or a front end goes back to the dashboard
+  as well.
+- F5 saves a quick state and F8 loads it. Tab is fast forward, F2 pauses,
+  F12 takes a screenshot and F11 switches full screen. You can change all of
+  them, with Ctrl, Alt or Shift too, and set them on the controller as Guide
+  or Back plus a button, the touchpad or Share.
 
 </td>
 <td valign="top">
 
 ### Controls, online, languages
-- **4 controller ports**: Automatic, any gamepad or the keyboard; remap every
-  button, per game too; dead zone and vibration; a Nintendo layout for
-  controllers with A on the right (A and B, X and Y swapped everywhere).
-- **Mouse as a stick**: player 1's mouse can move the left or right stick
-  (click the game to hold it, Esc lets it go), with its own sensitivity, per
-  game too, and its buttons can be assigned like keys.
-- **Xbox Communicator**: a voice headset in player 1's controller, your PC's
-  microphone and speakers, for games with voice chat or voice commands.
-- **Sticks like the Xbox controller's**: a modern stick's circle reaches the
-  Duke's full square, so diagonals register. Stick range and shape are set
-  on a screen that shows both sticks live, the range games expect and the
-  range yours reaches. Triggers get their own calibration screen too (dead
-  zone and full press).
-- **PAL games at 60 Hz**, as with the console's PAL-60 setting on; 50 Hz is
-  an option, for all games or one.
-- **Stereo or 5.1 surround**: the games' Dolby Digital mix, six channels
-  out (Settings › Audio; stereo by default).
-- **Online**: Insignia (the community's Xbox Live replacement), XLink Kai and
-  System Link on your network.
-- **11 languages**, your system's by default. Games start in your language,
-  or in English when the disc doesn't have it.
+- There are **4 controller ports**, each set to Automatic, any gamepad or the
+  keyboard. You can remap every button, for each game too, and set the dead
+  zone and vibration. A Nintendo layout swaps A with B and X with Y
+  everywhere, for controllers that have A on the right.
+- Player 1's mouse can move the left or right stick. You click the game to
+  hold it and Esc lets it go. It has its own sensitivity, per game too, and
+  its buttons can be assigned like keys.
+- The Xbox Communicator puts a voice headset in player 1's controller, using
+  your PC's microphone and speakers, for games with voice chat or voice
+  commands.
+- The sticks reach the same range as the Xbox controller's. A modern stick
+  moves in a circle, and xbased stretches it to the Duke's full square so
+  diagonals register. A screen shows both sticks live, the range games expect
+  and the range yours reaches. Each stick gets its own range, shape and dead
+  zones there, so slowing the aim on the right stick leaves the left one as
+  it was. The triggers have their own calibration screen for the dead zone
+  and the full press.
+- PAL games run at 60 Hz, like a console with its PAL-60 setting on. You can
+  pick 50 Hz instead, for all games or for one.
+- Sound can be stereo or 5.1 surround. In 5.1 you get the games' Dolby
+  Digital mix on six channels (Settings › Audio, stereo by default).
+- You can play online through Insignia, the community's Xbox Live
+  replacement, or XLink Kai, and over System Link on your network.
+- The interface comes in 11 languages and starts in your system's. Games
+  start in your language too, or in English when the disc doesn't have it.
 
 </td>
 </tr>
@@ -209,14 +250,14 @@ xbased doesn't include any copyrighted Xbox software.
 <table>
 <tr>
 <td width="50%"><img src="docs/media/dashboard.jpg" alt="Dashboard"><p align="center"><sub>The dashboard</sub></p></td>
-<td width="50%"><img src="docs/media/library.jpg" alt="Library"><p align="center"><sub>Your library, with box art</sub></p></td>
+<td width="50%"><img src="docs/media/library.jpg" alt="Library"><p align="center"><sub>Your library with box art</sub></p></td>
 </tr>
 <tr>
 <td><img src="docs/media/game.jpg" alt="Game page"><p align="center"><sub>A game's page</sub></p></td>
-<td><img src="docs/media/game-settings.jpg" alt="Per-game settings"><p align="center"><sub>Per-game settings</sub></p></td>
+<td><img src="docs/media/game-settings.jpg" alt="Per-game settings"><p align="center"><sub>Settings for one game</sub></p></td>
 </tr>
 <tr>
-<td><img src="docs/media/patches.jpg" alt="Patches and mods"><p align="center"><sub>Patches & mods</sub></p></td>
+<td><img src="docs/media/patches.jpg" alt="Patches and mods"><p align="center"><sub>Patches and mods</sub></p></td>
 <td><img src="docs/media/states.jpg" alt="Save states"><p align="center"><sub>Save states with pictures</sub></p></td>
 </tr>
 <tr>
@@ -224,34 +265,44 @@ xbased doesn't include any copyrighted Xbox software.
 <td><img src="docs/media/crt.jpg" alt="CRT filter"><p align="center"><sub>A CRT filter</sub></p></td>
 </tr>
 <tr>
-<td><img src="docs/media/controls.jpg" alt="Controller ports"><p align="center"><sub>4 controller ports</sub></p></td>
+<td><img src="docs/media/controls.jpg" alt="Controller ports"><p align="center"><sub>The 4 controller ports</sub></p></td>
 <td><img src="docs/media/shortcuts.jpg" alt="Shortcuts"><p align="center"><sub>Keyboard shortcuts</sub></p></td>
 </tr>
 <tr>
-<td><img src="docs/media/memory.jpg" alt="Memory manager"><p align="center"><sub>Memory manager</sub></p></td>
-<td><img src="docs/media/online.jpg" alt="Online"><p align="center"><sub>Online: Insignia, XLink Kai, System Link</sub></p></td>
+<td><img src="docs/media/memory.jpg" alt="Memory manager"><p align="center"><sub>The memory manager</sub></p></td>
+<td><img src="docs/media/online.jpg" alt="Online"><p align="center"><sub>Insignia, XLink Kai and System Link</sub></p></td>
 </tr>
 </table>
 
-<p align="center"><img src="docs/media/ultrawide.jpg" alt="Ultrawide" width="100%"><br><sub>Any screen: the dashboard at 21:9</sub></p>
+<p align="center"><img src="docs/media/ultrawide.jpg" alt="Ultrawide" width="100%"><br><sub>The dashboard on a 21:9 screen</sub></p>
 
 ## Getting started
 
-1. Download xbased from [Releases](https://github.com/crazyriddler/xbased/releases/latest):
-   unzip it anywhere (Windows) or run the AppImage (Linux).
-2. Start it: the dashboard opens. In **Games**, choose **Add games** (the last
-   card, or A on an empty library) to open the file browser: go to the folder
-   with your disc images and press X to add it, or A on a single image to add
-   just that one. It works with a gamepad, the keyboard or the mouse, and
-   lists every drive or mounted disk with its free space.
-3. Choose a game in **Games**. Box art downloads automatically (it can be
-   turned off).
+1. Download xbased from [Releases](https://github.com/crazyriddler/xbased/releases/latest).
+   On Windows you unzip it anywhere, and on Linux you run the AppImage.
+2. Start it and the dashboard opens. In **Games**, choose **Add games** (the
+   last card, or A on an empty library) to open the file browser. Go to the
+   folder with your disc images and press X to add all of it, or press A on
+   one image to add just that one. The browser works with a gamepad, the
+   keyboard or the mouse, and it lists every drive and mounted disk with its
+   free space.
+3. Choose a game in **Games**. Its box art downloads by itself, and you can
+   turn that off.
 
-Command line: `xbased <image.iso, .chd or a game's folder> [options]` starts a game directly; options
-are the same as the settings files' lines (`scale=2`, `uncap`, `crt=2`,
-`fullscreen=0`, `mod=<patch>`...). Settings are kept in `xbased.ini` (global)
-and `games/<TITLE ID>.<version>.ini` (per game) beside the executable on
-Windows, in `~/.local/share/xbased/` on Linux.
+You can also start a game from the command line with
+`xbased <image.iso, .chd or a game's folder> [options]`. The options are the
+same lines the settings files use (`scale=2`, `uncap`, `crt=2`,
+`fullscreen=0`, `mod=<patch>`...). On Windows the settings are kept beside the
+executable, in `xbased.ini` for all games and `games/<TITLE ID>.<version>.ini`
+for each one. On Linux they're in `~/.local/share/xbased/`, and on the Xbox
+in the app's own storage on the console.
+
+### On Xbox Series X|S
+
+The Xbox version is the same emulator with the same dashboard, built for the
+console. Put the console in Developer Mode, install the `.appx` from your PC
+through the Device Portal, set it to run as a game, and add your games from a
+USB drive. The [Xbox guide](docs/XBOX.md) walks you through each step.
 
 ### Default keyboard controls
 
@@ -274,150 +325,90 @@ A tap of the Guide button alone also opens the menu.
 
 ### Playing on Insignia
 
-[Insignia](https://insignia.live) is the community's free Xbox Live
-replacement. To play on it:
+[Insignia](https://insignia.live) is the community's free replacement for Xbox
+Live. Here's how to play on it.
 
-1. In **Online**, set **Network** to **Insignia** (its DNS is filled in).
+1. In **Online**, set **Network** to **Insignia**, and its DNS is filled in
+   for you.
 2. Get Insignia's Setup Assistant disc image from
    [insignia.live](https://insignia.live/guide/connect), add it to your games
-   like any other image and start it. It registers this console: follow its
+   like any other image and start it. It registers this console. Follow its
    steps and enter the code it shows on the website.
-3. For your Xbox Live account you need the Xbox dashboard (version 5960):
-   put its files (`xboxdash.xbe` and its folders) in `hdd/Partition2`, the
-   hard disk's C: drive, beside the executable. Then open it from **Online**
-   with **Xbox dashboard**, and in Xbox Live create a new account or recover
-   the one you have.
+3. To create or recover your Xbox Live account you need the Xbox dashboard
+   (version 5960). Put its files (`xboxdash.xbe` and its folders) in
+   `hdd/Partition2` beside the executable, which is the hard disk's C: drive.
+   Then open it from **Online** with **Xbox dashboard**, and in Xbox Live
+   create a new account or recover the one you have.
 4. Start a game that supports Xbox Live and sign in from its own Xbox Live
    menu.
 
-The Insignia disc image doesn't go in `hdd/Partition2`: it's started as a
-game. Only the Xbox dashboard's files go there.
+The Insignia disc image doesn't go in `hdd/Partition2`, because you start it
+as a game. Only the Xbox dashboard's files go there.
 
 ## Building from source
 
-xbased builds with clang and CMake. The third-party sources are fetched at
-pinned versions by `tools/fetch_deps.sh` into a `deps` folder beside the
-repository:
-
-```
-<work>/
-  xbased/      this repository
-  deps/        third-party sources (tools/fetch_deps.sh)
-  build/       build trees
-```
-
-The executable is built from the `xbased` target and named `xbased`.
-
-### Windows (x64)
-
-1. Install [MSYS2](https://www.msys2.org/) and open the **MSYS2 CLANG64** shell.
-2. Install the toolchain:
-
-   ```bash
-   pacman -S --needed git mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld \
-     mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python
-   ```
-
-3. Get the source, fetch the dependencies and build:
-
-   ```bash
-   git clone https://github.com/crazyriddler/xbased
-   cd xbased
-   tools/fetch_deps.sh
-   cmake -S native -B ../build/win -G Ninja -DCMAKE_BUILD_TYPE=Release \
-     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-   cmake --build ../build/win --target xbased
-   ```
-
-`../build/win/xbased.exe` runs from the build folder (its fonts and mods are
-copied beside it). It imports only system DLLs, so it runs on any Windows
-10/11 x64 with a Vulkan driver. To make the release zip in `../dist`
-(PowerShell): `tools\release\package_windows.ps1`
-
-### Linux (x86-64)
-
-1. Install the packages (Ubuntu/Debian; on other distributions, the same
-   libraries' development packages):
-
-   ```bash
-   sudo apt install git clang lld cmake ninja-build pkg-config python3 zlib1g-dev \
-     libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxfixes-dev \
-     libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libdecor-0-dev \
-     libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev \
-     libdbus-1-dev libibus-1.0-dev
-   ```
-
-2. Get the source, fetch the dependencies and build:
-
-   ```bash
-   git clone https://github.com/crazyriddler/xbased
-   cd xbased
-   tools/fetch_deps.sh
-   cmake -S native -B ../build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
-     -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-   cmake --build ../build/linux --target xbased
-   ```
-
-`../build/linux/xbased` runs from the build folder. Settings, saves and states
-go to `~/.local/share/xbased` (or beside the executable when a `portable.txt`
-is there). SDL3 is linked statically; at run time the system needs glibc 2.35
-or newer and a Vulkan driver (Mesa or the GPU vendor's). To make the AppImage
-in `../dist`: `tools/release/package_linux.sh ../build/linux` (the release
-one is built on Ubuntu 22.04, so it runs there and on newer distributions).
-
-More options (link-time optimization, the dependencies' location) are in
-[BUILDING.md](BUILDING.md).
+xbased builds with clang and CMake on Windows (MSYS2 CLANG64) and on Linux.
+`tools/fetch_deps.sh` fetches its third-party sources at pinned versions.
+[BUILDING.md](BUILDING.md) has the steps, the packages and the options.
 
 ## Credits
 
-- **xbased** by **[crazyriddler](https://github.com/crazyriddler)**, its creator
-  and maintainer: the emulator for x86-64 Windows and Linux, the
-  console-style dashboard and front end, the game fixes (Fable, The Thing,
-  BloodRayne 2, NFL Fever 2004, Panzer Dragoon Orta and more), internal
-  resolution up to 8x, 5.1 audio, the automatic updates and every release
-  ([CHANGELOG.md](CHANGELOG.md)).
-- **[hakuX](https://github.com/rfandango/hakuX)**, the emulator xbased started from. Its
-  README and changelog are in [docs/hakuX](docs/hakuX/).
-- Box art from the [libretro-thumbnails](https://github.com/libretro-thumbnails)
-  project. Interface font: Play (SIL Open Font License).
+- **xbased** is made by **[crazyriddler](https://github.com/crazyriddler)**,
+  who created it and maintains it.
+- **[hakuX](https://github.com/rfandango/hakuX)** and **[xemu](https://xemu.app)**,
+  for serving as its base and reference.
+- Box art comes from the [libretro-thumbnails](https://github.com/libretro-thumbnails)
+  project. The interface font is Play (SIL Open Font License).
+- [librashader](https://github.com/SnowflakePowered/librashader) (MPL-2.0)
+  runs the shader presets, which come from libretro's
+  [slang-shaders](https://github.com/libretro/slang-shaders). CRT Guest
+  Advanced and its NTSC and PAL signal passes are by guest(r), with Dr. Venom
+  and Azurfel. CRT Lottes is by Timothy Lottes, CRT Geom by cgwg, Themaister
+  and DOLLS, and the CRT beam simulator by Mark Rejhon of
+  [Blur Busters](https://blurbusters.com) and Timothy Lottes (MIT). Each one's
+  terms are in [shaders/README.md](shaders/README.md).
 - SDL3, Zydis, libslirp, libchdr, xxHash, volk, Vulkan Memory Allocator, glslang,
-  SPIRV-Reflect and the other components listed in [LICENSE](LICENSE).
+  SPIRV-Reflect and the other components are listed in [LICENSE](LICENSE).
+- On the Xbox, [SDL3-uwp](https://github.com/XboxEmulationHub/SDL3-uwp) runs
+  SDL3 as a console app, and [Mesa](https://mesa3d.org)'s Dozen
+  runs the Vulkan renderer over Direct3D 12.
 
 ## Thanks
 
-xbased's cheat and patch database is the work of the Xbox community, and
-it's here thanks to them:
+xbased's cheat and patch database is the work of the Xbox community, and it's
+here thanks to them.
 
-- **The cheat makers of the Xbox scene**: xboxtrainers.net, Team Evox-T,
-  Team Xored, Angelfly, k_away, Hitman, RoBoZeO, Falcon3, Thatguy, Xor and
-  everyone else who made the .etm and .xbtf cheat files EvolutionX,
-  Avalaunch and XBMC4Xbox ran (known there as trainers). The files come from
-  the [Xbox Original ETM Trainers](https://archive.org/details/ETMTrainers)
+- **The cheat makers of the Xbox scene**, xboxtrainers.net, Team Evox-T, Team
+  Xored, Angelfly, k_away, Hitman, RoBoZeO, Falcon3, Thatguy, Xor and everyone
+  else who made the .etm and .xbtf cheat files (known there as trainers) that
+  EvolutionX, Avalaunch and XBMC4Xbox ran. The files come from the
+  [Xbox Original ETM Trainers](https://archive.org/details/ETMTrainers)
   collection on the Internet Archive.
 - **[XBMC4Xbox](https://github.com/Rocky5/XBMC4Xbox)** and Team Xored, whose
-  trainer loader showed how those files run (xbased loads the same helper
-  routines for .xbtf files).
+  trainer loader showed how those files run. xbased loads the same helper
+  routines for .xbtf files.
 - **[icup321](https://github.com/icup321/XboxGraphicalPatches)** and
   **[Slippy2k](https://github.com/Slippy2k/XboxGraphicalPatches)** for their
   widescreen, 60 fps and 480p patches, and the **OgXHD** widescreen
   database that comes with them.
 - **[xemu](https://xemu.app)** and its [xdb](https://github.com/xemu-project/xdb)
   title database, which matched every patch to its game.
-- **[raddad772](https://github.com/raddad772)**, whose measurements of the
-  audio chip on a retail console (xemu pull request
-  [#3105](https://github.com/xemu-project/xemu/pull/3105)) the sound
-  emulation follows: the HRTF taps and routing, the filters, the resampler,
-  the volume curve, envelopes, LFOs and ramps.
-- **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware,
-  logs, workarounds for other users and the help across many issues.
-- Everyone who reports issues, tests games and shares saves and logs: that's
+- **[raddad772](https://github.com/raddad772)**, who measured the audio chip on
+  a retail console (xemu pull request
+  [#3105](https://github.com/xemu-project/xemu/pull/3105)). The sound
+  emulation follows those measurements for the HRTF taps and routing, the
+  filters, the resampler, the volume curve, envelopes, LFOs and ramps.
+- **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
+  the logs and workarounds shared with other users, and for the help across
+  many issues.
+- Everyone who reports issues, tests games and shares saves and logs. That's
   how the games on the list got fixed.
 
 ## License
 
-xbased, like hakuX, is free software under the GNU General Public License,
-version 3 or later ([COPYING](COPYING)). The third-party components keep their
-own licenses ([LICENSE](LICENSE), [licenses/](licenses/)).
+xbased is free software under the GNU General Public License, version 3 or
+later ([COPYING](COPYING)). The third-party components keep their own
+licenses ([LICENSE](LICENSE), [licenses/](licenses/)).
 
 <sub>xbased is not affiliated with or endorsed by Microsoft. Xbox is a trademark
-of Microsoft Corporation. Game names and box art shown belong to their owners.</sub>
+of Microsoft Corporation. Game names and box art shown here belong to their owners.</sub>

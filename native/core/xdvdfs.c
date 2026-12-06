@@ -122,6 +122,26 @@ bool nc_disc_open(NcDisc *d, int fd)
     return false;
 }
 
+bool nc_disc_image_read(const NcDisc *d, uint64_t off, void *buf, size_t len)
+{
+    return d->fd >= 0 && image_read(d->fd, buf, len, off);
+}
+
+uint64_t nc_disc_image_size(const NcDisc *d)
+{
+    if (d->fd < 0) {
+        return 0;
+    }
+    if (nc_chd_is(d->fd)) {
+        return nc_chd_size(d->fd);
+    }
+    if (nc_nbd_is(d->fd)) {
+        return nc_nbd_size(d->fd);
+    }
+    struct stat st;
+    return fstat(d->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
+}
+
 void nc_disc_close(NcDisc *d)
 {
     if (d->fd >= 0) {
@@ -246,6 +266,39 @@ static bool find_entry(void *ctx, const uint8_t *e)
     return true;
 }
 
+/* A name past FATX's 42 characters, as a tool that keeps to them left it:
+ * its first 42, or its stem cut so that its extension still fits. Midnight
+ * Club 3 DUB Edition Remix asks for its tournaments' loading screens by
+ * names of 43 (flash\loadscreen_career_tournament_DetMuscle.xbck); a copy
+ * made through such a tool has them cut, the open failed, and the game
+ * crashed to the dashboard's disc error as a tournament started (#538), as
+ * it does on a console run from its hard disk. */
+#define FATX_NAME_MAX 42
+
+static bool find_cut(void *ctx, const uint8_t *e)
+{
+    DirFind *f = ctx;
+    if (e[13] != FATX_NAME_MAX || f->len <= FATX_NAME_MAX) {
+        return false;
+    }
+    const char *ext = NULL;
+    for (size_t i = 0; i < f->len; i++) {
+        ext = f->name[i] == '.' ? f->name + i : ext;     /* the last dot */
+    }
+    const size_t elen = ext ? (size_t)(f->name + f->len - ext) : 0;
+    const bool head = name_eq(e + 14, FATX_NAME_MAX, f->name, FATX_NAME_MAX);
+    const bool stem = ext && elen < FATX_NAME_MAX &&
+                      name_eq(e + 14, FATX_NAME_MAX - elen, f->name, FATX_NAME_MAX - elen) &&
+                      name_eq(e + 14 + FATX_NAME_MAX - elen, elen, ext, elen);
+    if (!head && !stem) {
+        return false;
+    }
+    f->out->sector = nc_rd32(e + 4);
+    f->out->size = nc_rd32(e + 8);
+    f->out->attr = e[12];
+    return true;
+}
+
 /* the disc's own files */
 static bool disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
 {
@@ -270,8 +323,16 @@ static bool disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
             return false;
         }
         DirFind f = {p, (size_t)(end - p), &cur};
-        bool ok = image_read(d->fd, dir, cur.size, d->part_off + (uint64_t)cur.sector * NC_XDVDFS_SECTOR) &&
-                  nc_disc_dir_each(dir, cur.size, find_entry, &f);
+        const bool read = image_read(d->fd, dir, cur.size, d->part_off + (uint64_t)cur.sector * NC_XDVDFS_SECTOR);
+        bool ok = read && nc_disc_dir_each(dir, cur.size, find_entry, &f);
+        if (read && !ok && f.len > FATX_NAME_MAX && nc_disc_dir_each(dir, cur.size, find_cut, &f)) {
+            ok = true;
+            static unsigned s_logged;
+            if (s_logged++ < 4) {
+                nc_log("xbased-native", "disc: %.*s found by its first %d characters (the copy's name was cut)",
+                       (int)f.len, f.name, FATX_NAME_MAX);
+            }
+        }
         free(dir);
         if (!ok) {
             return false;
