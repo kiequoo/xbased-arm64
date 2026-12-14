@@ -788,7 +788,6 @@ void scr_settings(void)
          * menu's alike (#587) */
         opt_bool(&l, S_QUIT_CONFIRM, "ui.quitask", true, false);
         opt_bool(&l, S_CHECK_UPDATES, "update.check", true, false);
-        opt_bool(&l, S_SWAP_AB, "ui.swapab", false, false);
         opt_bool(&l, S_SHOW_HIDDEN, "ui.showhidden", false, false);
         opt_bool(&l, S_CLOCK_12H, "ui.clock12", false, false);
         opt_bool(&l, S_FAV_FIRST, "ui.favfirst", true, false);
