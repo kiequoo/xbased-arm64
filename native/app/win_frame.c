@@ -2,6 +2,7 @@
  * xbased — the game's frame (win_frame.h): Windows, then Linux (X11).
  */
 #include "native/app/win_frame.h"
+#include "native/app/win_session.h"
 
 #ifdef XBASED_UWP
 /* The Xbox (UWP): the app's one window is the frame. No frame process: the
@@ -65,10 +66,11 @@ bool nc_frame_minimized(void *frame)
     return false;
 }
 
-void nc_frame_close(void *frame, void *to)
+void nc_frame_close(void *frame, void *to, int code)
 {
     (void)frame;
     (void)to;
+    (void)code;
 }
 #else
 
@@ -378,6 +380,7 @@ typedef struct FpSrc {
     int64_t slow[FP_SLOW], slow_at;     /* ... the slowest picture of each of the last spans (the newest's number) */
     int64_t paced_due;                  /* ... the picture before's time, */
     uint64_t paced_v;                   /* ... and its number (the run's v) */
+    uint32_t undue;                     /* ... pictures with no time presented since (no frame's) */
     int64_t step_ns;                    /* ... the time between pictures, smoothed (fp_lead_max) */
 } FpSrc;
 
@@ -735,8 +738,15 @@ static int64_t fp_pace(int k, int64_t due, uint64_t v)
      * settles as fast as a 60 fps one's) */
     const int64_t step = due - s->paced_due;
     /* the time between the run's pictures, those let go between included
-     * (the presenter takes the newest) */
-    const int64_t per = s->paced_v && v > s->paced_v && v - s->paced_v < 64 ? step / (int64_t)(v - s->paced_v) : 0;
+     * (the presenter takes the newest), not those presented without a time
+     * of their own: an overlay's change over the same frame, the beam
+     * simulator's subframes and black frames (#697; counted, 4 pictures a
+     * frame at 240 Hz made the frames 4 ms apart, and the lead, kept under
+     * 3/4 of that, came a quarter refresh short of the vsync for one frame
+     * in ten) */
+    const uint64_t frames = v > s->paced_v + s->undue ? v - s->paced_v - s->undue : 1;
+    s->undue = 0;
+    const int64_t per = s->paced_v && v > s->paced_v && frames < 64 ? step / (int64_t)frames : 0;
     if (per > 2000000 && per < 60000000) {
         s->step_ns = s->step_ns ? s->step_ns + (per - s->step_ns) / 16 : per;
     }
@@ -1028,6 +1038,7 @@ static int fp_present(int k, uint64_t v, unsigned i)
 #ifdef XBASED_DEVCTL
         fp_dev_present(dd0.QuadPart, vsync ? 1 : 0, 0, 0, 0);
 #endif
+        s->undue++;
         fp_wait(P.used[b]);     /* the copy done (a moment): the run's image free again */
         fp_freed(k, v);
     }
@@ -1289,12 +1300,18 @@ static void grab_sync(void)
     grab_set(g_sh && g_sh->grab && g_presenting && GetForegroundWindow() == g_fw && !IsIconic(g_fw));
 }
 
+/* 0 none, 1 the arrow (the run's g_sh->cursor) */
 static int cursor_want(void)
 {
     if (g_grabbed) {
         return 0;
     }
-    return !g_presenting || (g_sh && g_sh->cursor);
+    return !g_presenting ? 1 : g_sh ? (int)g_sh->cursor : 0;
+}
+
+static HCURSOR cursor_of(int want)
+{
+    return want ? arrow() : NULL;
 }
 
 static void cursor_sync(void)
@@ -1305,7 +1322,7 @@ static void cursor_sync(void)
         SendMessageW(g_fw, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y)) != HTCLIENT) {
         return;
     }
-    SetCursor(want ? arrow() : NULL);
+    SetCursor(cursor_of(want));
     g_cursor_set = want;
 }
 
@@ -1344,7 +1361,7 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_SETCURSOR:
         if (LOWORD(l) == HTCLIENT) {
             g_cursor_set = cursor_want();
-            SetCursor(g_cursor_set ? arrow() : NULL);
+            SetCursor(cursor_of(g_cursor_set));
             return TRUE;
         }
         g_cursor_set = -1;      /* over the frame's edges */
@@ -1715,8 +1732,9 @@ bool nc_frame_minimized(void *frame)
     return IsIconic((HWND)frame) != 0;
 }
 
-void nc_frame_close(void *frame, void *to)
+void nc_frame_close(void *frame, void *to, int code)
 {
+    (void)code;     /* (the dashboard follows the run's process, not the frame's) */
     if (frame) {
         PostMessageA((HWND)frame, WM_FRAME_CLOSE, (WPARAM)to, 0);
     }
@@ -1727,10 +1745,15 @@ void nc_frame_close(void *frame, void *to)
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include "native/core/nc.h"     /* nc_log */
 #include <time.h>
 #include <unistd.h>
 
@@ -1830,6 +1853,8 @@ static unsigned children(Display *d, Window f, Window *top)
 
 static Atom g_msg_atom, g_min_atom;
 static volatile int g_toggle, g_quit, g_refocus;
+static volatile int g_quit_code;    /* the run's exit code with FRAME_MSG_CLOSE: the dashboard's to see (Close
+                                       xbased, DASH_EXIT_CLOSE, closes it too) */
 static volatile int g_set = -1;     /* FRAME_MSG_SET's, until taken */
 static Window g_fw;
 
@@ -1851,6 +1876,7 @@ static bool frame_hook(void *ud, XEvent *e)
         if (e->xclient.data.l[0] == FRAME_MSG_TOGGLE) {
             g_toggle = 1;
         } else if (e->xclient.data.l[0] == FRAME_MSG_CLOSE) {
+            g_quit_code = (int)e->xclient.data.l[1];
             g_quit = 1;
         } else if (e->xclient.data.l[0] == FRAME_MSG_SET) {
             g_set = (int)(e->xclient.data.l[1] & 3);
@@ -2069,26 +2095,43 @@ static int frame_run(int wfd, pid_t run, bool fs, bool fs60)
     }
     SDL_DestroyWindow(w);
     SDL_Quit();
-    return 0;
+    return g_quit_code;
 }
 
 void nc_frame_fork(bool fullscreen, bool fs60)
 {
-    int p[2];
+    int p[2], life[2];
     if (getenv("XBASED_FRAME_XID") || !getenv("DISPLAY") || pipe(p) < 0) {
         return;
+    }
+    if (pipe2(life, O_CLOEXEC) < 0) {
+        life[0] = life[1] = -1;
     }
     const pid_t run = fork();
     if (run < 0) {
         close(p[0]);
         close(p[1]);
+        if (life[0] >= 0) {
+            close(life[0]);
+            close(life[1]);
+        }
         return;
     }
     if (run > 0) {
         close(p[0]);
+        if (life[0] >= 0) {
+            close(life[0]);     /* (its writing end goes with this process) */
+        }
+        xs_game_drop();     /* the game's claim the runs' alone (win_session.h) */
         _exit(frame_run(p[1], run, fullscreen, fs60));     /* the parent: the frame */
     }
     close(p[1]);
+    if (life[0] >= 0) {
+        close(life[1]);
+        char lv[16];
+        snprintf(lv, sizeof(lv), "%d", life[0]);
+        setenv("XBASED_FRAME_LIFE", lv, 1);
+    }
     /* the run: the frame's window, or "0" for none */
     char v[32] = "";
     struct pollfd pf = {p[0], POLLIN, 0};
@@ -2102,6 +2145,66 @@ void nc_frame_fork(bool fullscreen, bool fs60)
     char s[32];
     snprintf(s, sizeof(s), "%lx", strtoul(v, NULL, 16));
     setenv("XBASED_FRAME_XID", s, 1);
+}
+
+static int life_fd(void)
+{
+    const char *v = getenv("XBASED_FRAME_LIFE");
+    const int fd = v ? atoi(v) : -1;
+    struct stat st;
+    return fd > 2 && fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) ? fd : -1;
+}
+
+static void *frame_watch(void *arg)
+{
+    const int fd = (int)(intptr_t)arg;
+    struct pollfd pf = {fd, POLLIN, 0};
+    char b;
+    for (;;) {
+        const int r = poll(&pf, 1, -1);
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r > 0 && !(pf.revents & (POLLHUP | POLLERR | POLLNVAL)) && read(fd, &b, 1) > 0) {
+            continue;   /* (nothing's written to it) */
+        }
+        break;
+    }
+    nc_log("xbased-app", "the session's frame is gone: this run goes too");
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_QUIT;
+    SDL_PushEvent(&e);
+    sleep(15);
+    nc_log("xbased-app", "still here 15 s after its frame went: it goes now");
+    _exit(0);
+    return NULL;
+}
+
+void nc_frame_watch(void)
+{
+    const int fd = life_fd();
+    if (fd < 0) {
+        unsetenv("XBASED_FRAME_LIFE");
+        return;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);     /* (only the runs' execs keep it: nc_frame_pass_on) */
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, frame_watch, (void *)(intptr_t)fd) != 0) {
+        nc_log("xbased-app", "the frame's watch couldn't start");
+    }
+    pthread_attr_destroy(&a);
+}
+
+void nc_frame_pass_on(void)
+{
+    const int fd = life_fd();
+    if (fd >= 0) {
+        fcntl(fd, F_SETFD, 0);
+    }
 }
 
 void *nc_frame_get(const char *title, bool fullscreen, bool fs60)
@@ -2222,11 +2325,11 @@ bool nc_frame_minimized(void *frame)
     return m;
 }
 
-void nc_frame_close(void *frame, void *to)
+void nc_frame_close(void *frame, void *to, int code)
 {
     (void)to;   /* the window manager gives the dashboard's window the focus */
     if (frame) {
-        send_msg(frame, FRAME_MSG_CLOSE, 0);
+        send_msg(frame, FRAME_MSG_CLOSE, code);
     }
 }
 

@@ -52,7 +52,7 @@ static uint32_t in_word(const Nv2aVshInput *in)
         sw |= (uint32_t)(in->swizzle[i] & 3u) << (2 * i);
     }
     return ((uint32_t)in->type & 7u) | (in->index & 255u) << 3 | sw << 11 | (in->is_negated ? 1u << 19 : 0u) |
-           (in->is_relative ? 1u << 20 : 0u);
+           (in->type == NV2ART_CONTEXT && in->is_relative ? 1u << 20 : 0u);   /* (a constant's alone: vsh.c identity_swz) */
 }
 
 static uint32_t out_word(const Nv2aVshOutput *o)
@@ -222,15 +222,20 @@ static const char k_vs_head[] =
     "  return vec4(0.0);\n"
     "}\n"
     /* an output (vsh.c out_write): R12 is oPos; oFog takes the most significant masked component;
-     * A0 the floor of x a little over (an index computed as a whole number lands on it) */
+     * A0 the floor of x a little over (an index computed as a whole number lands on it).
+     * Each written component is picked on its own: mix() with the bvec4 mask lost components
+     * on the Series X's D3D12 driver (a lamp's light without its red) */
     "void wr(uint w, vec4 v) {\n"
     "  uint ty = w & 7u, ix = (w >> 3) & 255u, m = (w >> 11) & 15u;\n"
     "  bvec4 mk = bvec4((m & 8u) != 0u, (m & 4u) != 0u, (m & 2u) != 0u, (m & 1u) != 0u);\n"
     "  if (ty == 1u && m != 0u) {\n"
-    "    if (ix == 12u) O[0] = mix(O[0], v, mk); else { uint r = ix %% 12u; R[r] = mix(R[r], v, mk); }\n"
+    "    if (ix == 12u) O[0] = vec4(mk.x ? v.x : O[0].x, mk.y ? v.y : O[0].y, mk.z ? v.z : O[0].z, mk.w ? v.w : O[0].w);\n"
+    "    else { uint r = ix %% 12u;\n"
+    "      R[r] = vec4(mk.x ? v.x : R[r].x, mk.y ? v.y : R[r].y, mk.z ? v.z : R[r].z, mk.w ? v.w : R[r].w); }\n"
     "  } else if (ty == 3u && m != 0u) {\n"
     "    if ((ix & 15u) == 5u) { O[5].x = (m & 1u) != 0u ? v.w : (m & 2u) != 0u ? v.z : (m & 4u) != 0u ? v.y : v.x;\n"
-    "      fogw = true; } else { uint r = ix & 15u; O[r] = mix(O[r], v, mk); }\n"
+    "      fogw = true; } else { uint r = ix & 15u;\n"
+    "      O[r] = vec4(mk.x ? v.x : O[r].x, mk.y ? v.y : O[r].y, mk.z ? v.z : O[r].z, mk.w ? v.w : O[r].w); }\n"
     "  } else if (ty == 5u) {\n"
     "    A0 = int(floor(v.x + 1.0 / 1024.0));\n"
     "  }\n"
@@ -283,7 +288,8 @@ static const char k_vs_tail[] =
     "  vTex0 = O[9]; vTex1 = O[10]; vTex2 = O[11]; vTex3 = O[12];\n"
     "  uint ft = (fl >> 8) & 255u;\n"
     "  vFog = fogw ? oFog.x : ft != 0u ? 0.0 : 1.0;\n"
-    "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u)) * " HLE_POINT_AA_GLSL ";\n"
+    /* (the NV2A's 64-pixel point limit, vsh.c) */
+    "  gl_PointSize = clamp(oPts.x, 1.0, 63.875) * float(max((pc.flags >> 16) & 255u, 1u)) * " HLE_POINT_AA_GLSL ";\n"
     "  float w = oPos.w;\n"
     "  if (w == 0.0) w = 1.0;\n"
     "  if (isinf(w)) w = w > 0.0 ? uintBitsToFloat(0x5F800000u) : uintBitsToFloat(0xDF800000u);\n"
@@ -626,7 +632,7 @@ static const char k_fs_head[] =
     "  if (fn == 0u || fn == 7u) return vec4(fn != 0u ? 1.0 : 0.0);\n"
     "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  vec3 pq = nvproj(tc);\n"
-    "  vec2 uv = pq.xy;\n"
+    "  vec2 uv = rect(s, pq.xy);\n"
     "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n"
     "  if ((pc.flags & (1u << s)) != 0u)\n"
     "    uv /= sz / ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
@@ -924,7 +930,8 @@ size_t hle_uber_fs_glsl(char *buf, size_t cap, unsigned set, unsigned depth, boo
         wb ? HLE_WBUF_STORE_GLSL :
         depth == 1 ? "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n"
         "        max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n"
-        "    gl_FragDepth = clamp(floor(gl_FragCoord.z * 16777215.0 + zo) / 16777215.0, 0.0, 1.0); }\n" : "");
+        "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n"
+        HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n" : "");
     return b.overflow ? 0 : b.len;
 }
 
@@ -964,12 +971,12 @@ bool hle_uber_vs_ok(const HleVshKey *k, const uint32_t *tokens, unsigned nslots)
 
 bool hle_uber_ps_ok(const HlePshKey *k)
 {
-    /* psh.c's text past this subset: the target's pixel, signed blending, point
-     * sprites, debug views */
+    /* psh.c's text past this subset: the target's pixel, signed blending, back
+     * colours, point sprites, debug views */
     if (k->compare & ~0xFFFFFu) {
         return false;
     }
-    if (k->fbfetch || k->sblend || k->wbuf > 1 || k->point_sprite || k->debug || k->fog > 4 ||
+    if (k->fbfetch || k->sblend || k->two_side || k->wbuf > 1 || k->point_sprite || k->debug || k->fog > 4 ||
         (k->alpha_test && k->alpha_func >= 8)) {
         return false;
     }

@@ -107,12 +107,21 @@ static void SDLCALL content_cb(void *ud, const char *const *files, int filter)
     SDL_SetAtomicInt(&g_content_picked, 1);
 }
 
+/* the choices asked (import_ask): xemu's disk, a folder, downloads and
+ * updates; the Xbox has no xemu to take saves from */
+#ifdef XBASED_UWP
+static const int k_import_what[] = {1, 2};
+#else
+static const int k_import_what[] = {0, 1, 2};
+#endif
+
 static void import_from(Dash *d, int choice)
 {
     (void)d;
-    if (choice < 0) {
+    if (choice < 0 || choice >= (int)SDL_arraysize(k_import_what)) {
         return;                         /* backed out of the question */
     }
+    choice = k_import_what[choice];
     if (choice == 2) {
         dash_toast(T(S_CONTENT_PICK));
         dash_browse_folder(T(S_CONTENT_FOLDER), content_cb, NULL);
@@ -136,11 +145,12 @@ static void import_ask(void)
     if (xi_running()) {
         return;
     }
-    static const char *choices[3];
-    choices[0] = T(S_IMPORT_FROM_XEMU);
-    choices[1] = T(S_IMPORT_FROM_FOLDER);
-    choices[2] = T(S_IMPORT_CONTENT);
-    dash_choose(T(S_IMPORT_SAVES_Q), choices, 3, import_from);
+    static const enum UiStr k_what[] = {S_IMPORT_FROM_XEMU, S_IMPORT_FROM_FOLDER, S_IMPORT_CONTENT};
+    static const char *choices[SDL_arraysize(k_import_what)];
+    for (size_t i = 0; i < SDL_arraysize(k_import_what); i++) {
+        choices[i] = T(k_what[k_import_what[i]]);
+    }
+    dash_choose(T(S_IMPORT_SAVES_Q), choices, (int)SDL_arraysize(k_import_what), import_from);
 }
 
 /* ---- the memory unit's image (#533): one such as xemu's xmu.img put on
@@ -335,8 +345,9 @@ void dash_import_poll(void)
         if (k > 0 && k < (int)sizeof(msg)) {
             if (r.no_keys) {
                 snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_MU_NO_KEYS));
-            } else if (r.no_cert) {
-                snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_IMPORT_XEMU_NOBIOS));
+            } else if (r.no_cert && k < (int)sizeof(msg) - 1) {
+                msg[k++] = ' ';
+                snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOBIOS), r.key_why);
             } else if (r.no_key) {
                 msg[k++] = ' ';
                 snprintf(msg + k, sizeof(msg) - (size_t)k, T(r.mu_out ? S_MU_EXPORT_NOKEY : S_IMPORT_XEMU_NOKEY),
@@ -346,8 +357,9 @@ void dash_import_poll(void)
     } else {
         int k = snprintf(msg, sizeof(msg), T(r.folder ? S_IMPORT_FOLDER_DONE : S_IMPORT_XEMU_DONE), r.titles, r.files,
                          r.resigned);
-        if (r.no_cert && k > 0 && k < (int)sizeof(msg)) {
-            k += snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_IMPORT_XEMU_NOBIOS));
+        if (r.no_cert && k > 0 && k < (int)sizeof(msg) - 1) {
+            msg[k++] = ' ';
+            k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOBIOS), r.key_why);
         } else if (r.no_key && k > 0 && k < (int)sizeof(msg)) {
             msg[k++] = ' ';
             k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOKEY), r.no_key);
@@ -605,7 +617,7 @@ static void size_text(int64_t bytes, char *out, size_t n)
 }
 
 /* X on a title (#468): its saves, or everything the emulator keeps of the
- * game besides: its settings (games/<ID>.<version>.ini), its save states
+ * game besides: its settings (settings/<ID>.<version>.ini), its save states
  * (states/<ID>.<version>/) and the cover and icon (covers/<ID>.<version>.png,
  * .icon.png, .ico) of the versions no longer in the library (those still
  * there keep theirs: the library shows them, and the icon comes only from
@@ -624,11 +636,12 @@ static void remove_named(const char *dir, const char *id, bool art)
             continue;   /* (one level: the pattern's) */
         }
         if (art) {
-            /* "<ID>.<version>" first: the library's key */
+            /* "<ID>.<version>" first: the library's key (an entry's own
+             * cover, #671, "<ID>.<version>#<name>#<disc>.png") */
             char key[32];
             const char *dot = strchr(names[i], '.');
-            const char *end = dot ? strchr(dot + 1, '.') : NULL;
-            if (!end || end - names[i] >= (ptrdiff_t)sizeof(key)) {
+            const char *end = dot ? dot + 1 + strcspn(dot + 1, ".#") : NULL;
+            if (!end || !*end || end - names[i] >= (ptrdiff_t)sizeof(key)) {
                 continue;
             }
             snprintf(key, sizeof(key), "%.*s", (int)(end - names[i]), names[i]);
@@ -655,7 +668,7 @@ static void del_title(Dash *d)
     remove_tree(e->dir);
     if (g_del_all) {
         char dir[1100];
-        static const char *const k_dirs[3] = {"games", "states", "covers"};
+        static const char *const k_dirs[3] = {"settings", "states", "covers"};
         for (int i = 0; i < 3; i++) {
             snprintf(dir, sizeof(dir), "%s%s", cfg_data_dir(), k_dirs[i]);
             remove_named(dir, e->id, i == 2);
@@ -728,9 +741,55 @@ static void del_save(Dash *d)
     load_saves();
 }
 
+/* a save copied out: to base/<title ID>/<save>, the title's own files with
+ * it (icons and names on another console) */
+static void copy_save(const char *base, const char *dir, const char *id)
+{
+    char to[1400], tf[1300], tt[1500], msg[1600];
+    snprintf(to, sizeof(to), "%s/%s", base, g_title->id);
+    SDL_CreateDirectory(to);
+    static const char *const k_tf[] = {"TitleMeta.xbx", "TitleImage.xbx", "SaveImage.xbx"};
+    for (int f = 0; f < 3; f++) {
+        snprintf(tf, sizeof(tf), "%s/%s", g_title->dir, k_tf[f]);
+        snprintf(tt, sizeof(tt), "%s/%s", to, k_tf[f]);
+        SDL_CopyFile(tf, tt);
+    }
+    snprintf(tt, sizeof(tt), "%s/%s", to, id);
+    native_seps(tt);
+    if (copy_tree(dir, tt)) {
+        snprintf(msg, sizeof(msg), "%s %s", T(S_EXPORTED_TO), tt);
+    } else {
+        snprintf(msg, sizeof(msg), "%s", SDL_GetError());
+    }
+    dash_toast(msg);
+}
+
+#ifdef XBASED_UWP
+/* the Xbox: the exports' folder is the app's own, which nothing else there
+ * opens, so the save goes to a folder chosen in the dashboard's browser (a
+ * USB drive's, say) */
+static char g_copy_dir[1100], g_copy_id[16], g_copy_to[1100];
+static SDL_AtomicInt g_copy_picked;     /* 1: a folder chosen (g_copy_to) */
+
+static void SDLCALL copy_cb(void *ud, const char *const *files, int filter)
+{
+    (void)ud;
+    (void)filter;
+    if (files && files[0] && files[0][0]) {
+        snprintf(g_copy_to, sizeof(g_copy_to), "%s", files[0]);
+        SDL_SetAtomicInt(&g_copy_picked, 1);
+    }
+}
+#endif
+
 void scr_memory_title(void)
 {
     const float W = ui_w(), H = ui_h();
+#ifdef XBASED_UWP
+    if (SDL_CompareAndSwapAtomicInt(&g_copy_picked, 1, 0)) {
+        copy_save(g_copy_to, g_copy_dir, g_copy_id);
+    }
+#endif
     draw_header(g_title->name, T(S_SAVED_GAMES));
     List l;
     list_begin(&l, 74, 150, W - 148, H - 244, 76);
@@ -751,11 +810,9 @@ void scr_memory_title(void)
                 dash_ask(T(S_CONFIRM_DELETE), del_save);
             }
             if (D.in.y || D.in.ok) {
-                char ex[1100], to[1400];
-                exports_dir(ex, sizeof(ex));
-                SDL_CreateDirectory(ex);
                 if (e->exported_only) {
                     /* back to the disk */
+                    char to[1400];
                     snprintf(to, sizeof(to), "%s/%s", g_title->dir, e->id);
                     if (copy_tree(e->dir, to)) {
                         dash_toast(T(S_IMPORT));
@@ -763,23 +820,16 @@ void scr_memory_title(void)
                         break;
                     }
                 } else {
-                    snprintf(to, sizeof(to), "%s/%s", ex, g_title->id);
-                    SDL_CreateDirectory(to);
-                    /* the title's own files go with it: icons and names on another console */
-                    char tf[1300], tt[1500];
-                    static const char *const k_tf[] = {"TitleMeta.xbx", "TitleImage.xbx", "SaveImage.xbx"};
-                    for (int f = 0; f < 3; f++) {
-                        snprintf(tf, sizeof(tf), "%s/%s", g_title->dir, k_tf[f]);
-                        snprintf(tt, sizeof(tt), "%s/%s", to, k_tf[f]);
-                        SDL_CopyFile(tf, tt);
-                    }
-                    snprintf(tt, sizeof(tt), "%s/%s", to, e->id);
-                    native_seps(tt);
-                    if (copy_tree(e->dir, tt)) {
-                        char msg[1600];
-                        snprintf(msg, sizeof(msg), "%s %s", T(S_EXPORTED_TO), tt);
-                        dash_toast(msg);
-                    }
+#ifdef XBASED_UWP
+                    snprintf(g_copy_dir, sizeof(g_copy_dir), "%s", e->dir);
+                    snprintf(g_copy_id, sizeof(g_copy_id), "%s", e->id);
+                    dash_browse_folder(T(S_EXPORT_FOLDER), copy_cb, NULL);
+#else
+                    char ex[1100];
+                    exports_dir(ex, sizeof(ex));
+                    SDL_CreateDirectory(ex);
+                    copy_save(ex, e->dir, e->id);
+#endif
                 }
             }
         }

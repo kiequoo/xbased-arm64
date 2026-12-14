@@ -38,6 +38,12 @@ static bool amd_vb(const HleDriver *d)
            !(d->drv.driverID == VK_DRIVER_ID_MESA_RADV && d->legacy_vattr);
 }
 
+/* AMD's own drivers (Windows' and AMDVLK), not Mesa's RADV */
+static bool amd_own(const HleDriver *d)
+{
+    return d->drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || d->drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+}
+
 #ifdef XBASED_DOZEN
 /* Mesa's Vulkan over D3D12 (the Xbox build's) */
 static bool dozen(const HleDriver *d)
@@ -56,6 +62,10 @@ static const HleQuirk k_quirks[] = {
      * integers at offset 3, which AMD's vertex fetch reads only at an offset
      * their size divides. */
     { HLE_QUIRK_VB_ALIGN, "vb_align", amd_vb },
+    /* AMD's proprietary driver (RX 6600, Halo 2 after the Bungie logo, #325;
+     * Radeon 890M, 24.8.1, Azurik's training room, #548): an access violation
+     * inside vkCreateGraphicsPipelines linking a pipeline from its libraries */
+    { HLE_QUIRK_NO_GPL, "no_gpl", amd_own },
 #ifdef XBASED_DOZEN
     /* Dozen on the Xbox Series X (another emulator's findings on the
      * console, 2026): E_INVALIDARG for an input element's AlignedByteOffset
@@ -68,6 +78,12 @@ static const HleQuirk k_quirks[] = {
     /* Dozen without options13 (the console's caps emulated on a GeForce,
      * 2026-12-03): SNK vs. Capcom at two thirds of its speed */
     { HLE_QUIRK_COPY_ALIGN, "copy_align", dozen },
+    /* Dozen on the Xbox Series X (2026-12-11): Halo's lake reflected black
+     * on its left half. Its sky is a 64x64 DXT1 cube whose faces 2 and 3
+     * sampled black at their full size and face 4 at a quarter of it; the
+     * same cube decoded samples whole, and desktop Dozen on a GeForce
+     * samples the DXT one right */
+    { HLE_QUIRK_CUBE_DXT, "cube_dxt", dozen },
 #endif
 };
 

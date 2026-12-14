@@ -17,6 +17,8 @@ bool hle_back_restart_ok(void);
  * seen: MONITORX/MWAITX, UMONITOR/UMWAIT or PAUSE. */
 void hle_wait_line(const volatile uint32_t *p, uint32_t seen);
 bool hle_back_running(void);
+/* The process about to end: the pipeline record and cache written (any thread). */
+void hle_back_save_caches(void);
 void hle_back_kick(void);
 /* The guest blocks on the timeline: pending fence / kick boundaries are
  * submitted at once (vCPU thread). */
@@ -32,9 +34,12 @@ void hle_tl_lose(void);
 /* len bytes the GPU copies into the arena at arena_off go to guest memory at
  * pa once it reaches value, before any thread sees the value (a readback
  * without zero-copy guest RAM; keep_hot: a target's image the guest's store
- * into its memory asked for, its bytes on hot edge pages left as they are).
+ * into its memory asked for, or a new target over it, its bytes on hot edge
+ * pages left as they are but for [need_pa, need_pa + need_len), the new
+ * target's).
  * False if too many wait (nothing queued). */
-bool hle_tl_land(uint64_t value, uint32_t arena_off, uint32_t pa, uint32_t len, bool keep_hot);
+bool hle_tl_land(uint64_t value, uint32_t arena_off, uint32_t pa, uint32_t len, bool keep_hot,
+                 uint32_t need_pa, uint32_t need_len);
 /* The back end recorded the copy into arena_off (rows of row bytes, pitch
  * apart): those land (else nothing does). */
 void hle_tl_land_copied(uint32_t arena_off, uint32_t pitch, uint32_t row, uint32_t rows);
@@ -53,7 +58,7 @@ typedef void (*HleLandDone)(uint32_t token, bool landed);
 bool hle_tl_land_room(unsigned n);
 uint64_t hle_tl_land_oldest(void);
 bool hle_tl_land_swz(uint64_t value, uint32_t off, uint32_t pa, uint32_t w, uint32_t h, uint32_t bpp,
-                     HleLandDone done, uint32_t token, bool keep_hot);
+                     HleLandDone done, uint32_t token, bool keep_hot, uint32_t need_pa, uint32_t need_len);
 bool hle_tl_land_copy(uint64_t value, uint32_t spa, uint32_t spitch, uint32_t dpa, uint32_t dpitch,
                       uint32_t row, uint32_t rows, HleLandDone done, uint32_t token);
 bool hle_tl_land_note(uint64_t value, HleLandDone done, uint32_t token);
@@ -76,5 +81,12 @@ void hle_back_draw_diag(void);      /* logs the draw-feature counters */
 /* Frames the render thread finished in this process (its swaps; after a
  * savestate's load, the frames since it). Any thread. */
 uint64_t hle_back_swap_count(void);
+
+/* For the frame-rate counter's full level (#699), any thread's: the time
+ * the frames' work took on the GPU, summed while watched (ns; false: the
+ * GPU can't time it); the GPU's name. */
+void hle_back_gpu_time_watch(bool on);
+bool hle_back_gpu_time(uint64_t *ns);
+const char *hle_back_gpu_name(void);
 
 #endif

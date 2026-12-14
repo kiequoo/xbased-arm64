@@ -1,5 +1,367 @@
 # xbased changelog
 
+## 1.3.6 (2026-12)
+
+### Fixes
+- Serious Sam's camera stood still for a frame and then jumped twice as
+  far as it turned, and the game stalled for a moment after a state was
+  loaded (#38).
+- Battlestar Galactica went back to the dashboard after many hours of
+  play (#717).
+- Group S Challenge had dark blocks beside and ahead of the cars (#720).
+- TOCA Race Driver and Pro Race Driver's car shadows had a straight piece
+  cut out (#719).
+- Dead or Alive 1 Ultimate started from Dead or Alive 2 Ultimate's disc
+  went on to DOA2 after the arcade, and DOA2 started from DOA1's disc the
+  other way round (#661).
+- A cover picked for one of several entries of the same game, as both
+  discs of Dead or Alive Ultimate, a modified copy beside the original or
+  homebrews without an ID, changed the others too (#671).
+- Importing saves from an Xbox said the BIOS or boot ROM wasn't found when
+  both were there (#721). It now says which file failed and why, in the
+  message and in save_import.log. A UDATA with more than 512 games had the
+  rest copied but not re-signed, and now up to 4096 are.
+- Mip levels and cube faces that a game draws itself were read before the
+  GPU had set them up.
+
+### Xbox Series X|S
+- Call of Duty Finest Hour crashed as it started (#725). It looks for
+  controllers once, right after it starts USB, and opened one it found
+  that early before it was ready to read it. Controllers now take as long
+  to show up as on a real console.
+- Set to Dev Home's App type, xbased now opens with a large notice in your
+  language that says to switch it to Game and start it again, and it closes
+  when you accept (#734). An App only gets 1 GB of memory, so games ran
+  slowly or crashed.
+
+## 1.3.5 (2026-12)
+
+### New
+- Calibration takes the place of each game's brightness (#692). RGB range
+  (full or limited), brightness, contrast, color saturation and gamma, each
+  with its own test pattern, for every game or just one. Original leaves the
+  picture as the game makes it, and a brightness set in 1.3.4 carries over
+  as its gamma.
+- The frame rate counter has levels (#690, #699). The number alone, with
+  the frame times, with their graph, and Full, which adds the 1% and 0.1%
+  lows, CPU and GPU use of the PC and of the emulated Xbox, memory and the
+  system. The number takes only the room its digits need and updates every
+  half second.
+- Black frame insertion, in Video right after the CRT filter and per game
+  (#697). 1 to 7 black frames after each frame, as many as the refresh
+  fits, and the help under it says which. It needs a fixed refresh and
+  can't be on with CRT Beam. Not on the Xbox.
+- Games can be loaded into RAM before they start, in System and per game
+  (#696). Only the parts the game's files use are read, CHDs on several
+  threads, with a progress bar. PC only.
+- Covers have one section in a game's menu. Download with the likeliest
+  names first and their pictures, the game's own covers, from a file, its
+  folder, or no cover at all.
+
+### Fixes
+- At high render scales on smaller GPUs, games with 2D could stutter while
+  the counter showed 60, as Dead or Alive 2 Ultimate at 6x (#715). The 2D
+  smoothing costs about half as much now, with the same picture.
+- Madden NFL 2002 had darker triangles flickering inside the players'
+  shadows (#716).
+- ESPN NFL 2K5 froze right after the intro of a Quick Game (#708).
+- Group S Challenge's rear view box was empty in the bumper view (#702).
+- World Racing ran far below 60 in races (#703).
+- Gundam Battle Operating Simulator stopped at Error 5, and its netboot
+  image wasn't recognized (#667).
+- The CRT beam simulator dropped many of its refreshes on Windows.
+
+## 1.3.4 (2026-12)
+
+### New
+- Each game's settings have a brightness of their own, from -50 to +50
+  (#692). 0 is the game as it is, black and white stay where they are, and
+  it changes at once from the in-game menu.
+- Silent Scope Complete gets a light gun in player 1's port on its own, so
+  the mouse aims the scope (#688).
+
+### Fixes
+- Scaler's character had no shadow (#682).
+- 50 Cent: Bulletproof's shadows broke into pieces and flickered (#434).
+  States saved before this version keep the old memory layout and still
+  show it.
+- V-Rally 3 had a pale blue patch following the car (#687).
+- Virtual Pool dropped whole frames in rooms with many reflections (#691).
+- Super Monkey Ball Deluxe's movies were black on AMD cards (#458).
+- House of the Dead 3 didn't reload with the reload button or a quick shot
+  off the screen (#686).
+- Tony Hawk's Project 8 still had a thin line of noise on its loading
+  screen (#689).
+- System link games now see xemu and consoles over XLink Kai, not only
+  other copies of xbased (#642). A PC with two addresses on one network
+  adapter, as with connection sharing, gets the other side's replies too.
+- On the Xbox, game folders and Chihiro images (CHD, cue, gdi) didn't boot
+  and said the file wasn't an Xbox disc image (#684).
+
+## 1.3.3 (2026-12)
+
+### New
+- The volume goes up to 200%, in Settings and in each game's settings
+  (#673). Over 100% the help says loud parts can crackle or distort.
+- Arcade games go together at the end of the game list (#679). Find has
+  an Arcade games last row to turn that off.
+- In Chihiro games the controls show Back as Back (coin), the button that
+  puts a coin in (#665). Like any other it can go on a key or another
+  button.
+
+### Fixes
+- Project Gotham Racing 2's tree leaves could cover the whole screen
+  (#644). On the Xbox each car also had a black line around it.
+- Splinter Cell Chaos Theory froze after a mission's briefing when the
+  cache was set to be cleared (#675). Clearing it now happens when
+  xbased starts a game, not when the game restarts itself.
+- Splinter Cell sometimes froze loading a level, a checkpoint or a state
+  on AMD cards on Windows (#668).
+- xbased didn't start on Windows N and KN, or anywhere Media Foundation
+  is missing (#664). Without it the songs added as soundtracks aren't
+  converted, and everything else works.
+- Ollie King's board didn't turn (#662). The left stick sideways or the
+  d-pad leans it now.
+- Tony Hawk's Pro Skater 3 still moved unevenly now and then (#645).
+- Tony Hawk's Project 8 showed a band of noise on its loading screen
+  (#652).
+- Silent Scope 2's scope showed white after a few seconds (#640).
+- The Matrix: Path of Neo's movies flashed white (#573).
+- Conker: Live & Reloaded went back to its intro in the middle of a
+  multiplayer match (#653).
+- A texture the game was writing while xbased copied it could keep an old
+  picture for good. Halo 2 with the console's disc speed now and then left
+  letters out of its menus that way (#663).
+- Online mode no longer holds the disc to the console's speed (#663). It
+  follows the disc speed setting like the rest, so Halo 2's maps load
+  fast online and in system link too.
+- Phantasy Star Online crashed going to the lobby on a server (#658).
+- Halo's lake didn't reflect the sky right on the Xbox.
+- The PAL Halo ran at 25 fps in Original, unevenly on a 60 Hz screen.
+  With PAL-60 on, the default, it runs at 30 like the NTSC one.
+- VGA is gone from the cable options (#659). It only suited homebrew and
+  broke games, and on the Xbox choosing it closed the app for good. A
+  saved VGA setting starts as HDTV.
+
+## 1.3.2 (2026-12)
+
+### New
+- Dead or Alive Ultimate's two games each start from either of its discs
+  (#632). The game's menu has Start Dead or Alive 1 Ultimate and Start
+  Dead or Alive 2 Ultimate under Play. From a front end, xbe=Doa1.xbe or
+  xbe=DOA2.xbe on the command line does the same.
+- Chihiro netboot images, the decrypted .bin files xemu's Chihiro fork
+  boots, play as they are, with no MAME zip or PIC beside them (#639).
+  They show up in Games under the game's name.
+
+### Fixes
+- On some Windows laptops games ran a little faster than the screen, a
+  frame too many every few seconds (#616). The vsyncs Windows reported
+  jumped now and then and xbased followed them.
+- Project Gotham Racing slowed down in Tokyo's races (#627).
+- The DualShock 3's pressure didn't come through DsHidMini on Windows
+  (#634). Set DsHidMini to SXS mode. The Linux version reads it too now.
+- Tony Hawk's Pro Skater 3 juddered on Linux, a frame showing twice every
+  few seconds (#645). The Linux version now follows the display's
+  refreshes where the driver reports them, as the Windows one does.
+- Saves imported from xemu came out damaged in EA's games (Def Jam, SSX
+  On Tour, Need for Speed, The Godfather) and stayed signed for xemu in
+  Tony Hawk's American Wasteland (#646).
+- After every update the first run of each level built its shaders again
+  while playing, and that brought frame drops (#648). Each game's list of
+  shaders is now kept from one version to the next.
+- Every restart of a game added another connected application in XLink
+  Kai (#642).
+- On the Xbox, with xbased set to Dev Home's App type, every game crashed
+  as it started (#655). An App only gets 1 GB, so set it to Game. xbased
+  now also runs within that 1 GB.
+
+## 1.3.1 (2026-12)
+
+### New
+- A game's own settings are kept in a settings folder beside xbased.ini
+  instead of the games folder (#641). The ones already there move over
+  by themselves.
+- The keyboard's controls test is T now, held for two seconds (#641). It
+  used to be the keys on the stick clicks, and with those on C and V the
+  V asked to put the defaults back instead.
+- Text fields, such as a game's name, select with the mouse or with
+  Shift, and Ctrl+A, Ctrl+C and Ctrl+X work on the selection (#617).
+
+### Fixes
+- The Warriors froze on its loading screens at 720p (#622). It ran out of
+  memory while loading a level.
+- Dead or Alive 2 Ultimate dropped frames while the screenshot notice
+  faded in and out at a high render scale (#628).
+- The Lord of the Rings: The Third Age's intro came out gray, without its
+  green haze (#624).
+- Colin McRae Rally 3's menu music jumped in volume in stereo (#635).
+- In Colin McRae Rally 3's Super Special Stage the other car left its
+  line and got stuck on AMD processors (#636).
+- After a few minutes at Helm's Deep in The Return of the King the walls
+  turned into stretched stripes, until a state load (#619).
+- With XLink Kai, xbased reconnected to the engine every second and its
+  log kept growing, so Halo 2's system link never found a game (#642).
+
+## 1.3.0 (2026-12)
+
+### New
+- Sega Chihiro arcade games (#464). The House of the Dead III, Crazy
+  Taxi High Roller, Virtua Cop 3, OutRun 2, OutRun 2 Special Tours, Ollie
+  King, Wangan Midnight Maximum Tune, Maximum Tune 2 and Ghost Squad play
+  in xbased. A GD-ROM dump (cue, gdi or CHD) needs the game's MAME zip
+  beside it, where its key is, and an extracted game folder plays as it
+  is. They show up in Games with an arcade look of their own, run on free
+  play, and Back puts in a coin. Test and Service are in the game menu,
+  Maximum Tune's cards are kept as files, and savestates work as in any
+  Xbox game.
+- Steering wheels (#556). Any wheel your PC sees can be a player's
+  controller, with its own page in Controls for the buttons, the pedals
+  and how far it turns. The Chihiro racers drive a force feedback wheel,
+  and their bumps and crashes reach a controller's rumble too.
+- What the console sees in each port, in Controls (#556). Every port can
+  have a controller, a steering wheel, a light gun or a Steel Battalion
+  controller plugged in, for all games or for one, and Automatic picks
+  the right one for the games that need it.
+- Light guns (#485, #626). The House of the Dead III and the Chihiro gun
+  games get one on their own. The mouse aims right where you point and
+  its right button shoots off the screen to reload. With a controller the
+  right stick moves a sight in the player's colour and RT fires. The
+  light gun has its own controls page, and the sight can be hidden.
+- Steel Battalion's big controller (#373). Back shows its panel on screen
+  with every switch and light, and the keyboard and the controller cover
+  the rest. Its page in Controls lists all of its inputs.
+- Original discs in a compatible PC drive (#606, experimental). With a
+  drive that GDOX supports, your disc shows up first in Games, ready to
+  play from the drive or to copy as an XISO into a games folder.
+- A game's settings have a Controls tab with everything about that
+  game's controls, and the game menu lists only that game's settings.
+
+### Fixes
+- Azurik went black after New Game with AMD's own Vulkan driver on
+  Windows (#548). The driver crashed building the shaders that draw while
+  the exact ones compile. Those are now built whole on AMD's drivers.
+- The sky in Whiplash's first cutscene came out deep blue, with a white
+  glow at the top (#531). The game sets its fog's range without choosing
+  a fog mode, and the console takes that as linear fog. xbased does too
+  now.
+- Halo's menu text had straight lines round its letters at a higher
+  render scale.
+- Homebrew built with nxdk starts again and powers off when it ends.
+- A disc that can't be read no longer leaves a games/.ini file behind.
+
+## 1.2.36 (2026-12)
+
+### New
+- Quit from a game, in Settings > Interface, has a third choice, Both
+  (#587). The game menu then ends with Quit to dashboard and Quit xbased.
+- Closing xbased asks first, with No picked, from the dashboard's Exit
+  and from the game menu's Quit xbased alike (#587). Ask before closing
+  xbased, in the same place, turns the question off.
+- Time played, last played, favorites, hidden games and the names you
+  gave your games are now kept in playtime.txt beside xbased.ini, where
+  they're easy to find and back up (#587). They used to be in the covers
+  folder, and the old file moves over by itself.
+- A test mode in the controller settings (#475). Hold L3 and R3 for two
+  seconds and whatever you press lights up on the controller, without
+  moving anything or changing a binding. Hold them again to leave it.
+
+### Fixes
+- The light that comes in with the passing train in Splinter Cell:
+  Pandora Tomorrow's Paris tunnel shone through the walls instead of the
+  windows (#540). The game copies the train light's shadow map into small
+  images and reads them back as depth, and xbased found no depth there,
+  so nothing blocked the light. Those copies now block it as on a
+  console.
+- With Aspect ratio on Auto, a game with a widescreen patch on, such as
+  Bloody Roar Extreme or Rayman 3's PAL version, came out squeezed into a
+  4:3 box (#532). Those games still tell the console they're 4:3. Auto
+  now shows them at 16:9 while the patch is on.
+- On Linux, a game kept as a folder whose DEFAULT.XBE is in capitals
+  didn't show in Games, and adding it said it was already there (#594).
+
+### Xbox Series X|S
+- Project Zero's movies were black, with only the game's subtitles over
+  them (#613). The console's graphics driver blended them by the whole
+  constant colour where the game asked for its alpha alone.
+
+## 1.2.35 (2026-12)
+
+### Fixes
+- The hybrid shader mode now works on every GPU. On AMD drivers without
+  graphics pipeline libraries, and on the Xbox, it had no interpreters to
+  draw with while a new shader was built, so objects went missing for a
+  moment and some games stuttered the first time through an area. Its
+  interpreters are now built there as whole pipelines, the way Dolphin's
+  ubershaders work, ready before the games need them. Every install
+  switches to hybrid once more, and a mode chosen after that stays.
+- Shaders built just before loading a savestate, restarting a game or
+  quitting xbased were lost, since the cache was written at most once a
+  minute. They're now kept for next time.
+
+### Xbox Series X|S
+- A horizontal line tore across the picture in I-Ninja, Jet Set Radio
+  Future, Project Gotham Racing 2 and other games on TVs without variable
+  refresh (#610). V-Sync is now always on, showing the newest whole frame
+  at each refresh without making the emulator wait for it, so it adds no
+  input lag.
+- The console's display runs at a slightly different rate on each
+  launch, down to 58.4 Hz, and on the slower ones the emulated display
+  drifted off it and dropped a frame every half second or so. With
+  variable refresh allowed, the console's occasional half-refresh shifts
+  could also throw it off. It now stays on the console's refresh every
+  time.
+- Hybrid is the only shader mode, so Settings has no choice for it.
+- No screenshot shortcut (the console's Share button takes its own
+  captures), no mute in background (the console handles an app's sound
+  when it's behind) and no import from xemu's disk.
+- A save copied from Memory goes to a folder you pick in the dashboard's
+  browser, a USB drive's for example, instead of the app's own exports
+  folder that nothing else could open.
+
+## 1.2.34 (2026-12)
+
+### New
+- The on-screen keyboard on PC too. A text field opened with a
+  controller, such as a game's name or an Online address, brings up the
+  same keyboard as on the Xbox. With the keyboard or the mouse it's typed
+  into in place, as before.
+- Copy, cut and paste in the rename and search fields (#603). Ctrl+V or
+  Shift+Insert pastes, Ctrl+C or Ctrl+Insert copies and Ctrl+X cuts.
+
+### Fixes
+- On Linux, quitting a game to the dashboard left a second dashboard
+  running beside the first (#590). Both listened to the controller, so
+  games started over games, the app came back after being closed and the
+  Xbox dashboard from Settings went round in a loop. The game didn't know
+  a dashboard was waiting for it, because it was started with the
+  environment xbased had when it opened.
+- One dashboard and one game at a time for each data folder, on Windows
+  and Linux (#590). Opening xbased again brings the open dashboard to the
+  front, and a second game opened while one plays, or while it restarts
+  from its menu, doesn't start. A game started from a shortcut beside an
+  open dashboard has the controller to itself, and its Quit to dashboard
+  goes back to that dashboard. Opening xbased right after quitting it
+  opens it, even while the one before is still closing.
+- Settings were lost now and then (#601). Two processes saving
+  xbased.ini at the same moment could delete it, and the next start came
+  up with the defaults. Each process now writes its own copy and puts it
+  in place in one step.
+- Typing fast in a text field could drop letters, as only the last key of
+  each frame counted.
+- On Windows, every xbased window could take the icon and name of a
+  game's desktop shortcut on the taskbar (#600). Windows took that
+  shortcut for xbased's own. Game shortcuts are now made so it doesn't,
+  and the ones made before are mended when the dashboard opens.
+- The dashboard's selection could jump when its window came up under a
+  mouse pointer at rest, so a button pressed then did something else.
+- On Linux with GNOME on Ubuntu 24.04, quitting xbased or restarting a
+  game could crash the desktop and end the whole session. The compositor
+  crashed when a window went away before it had read that. xbased now
+  takes its windows down and waits for the compositor first.
+- On Linux, closing the terminal xbased was started from now quits it
+  properly.
+
 ## 1.2.33 (2026-12)
 
 ### Fixes

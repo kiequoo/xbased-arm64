@@ -22,6 +22,14 @@ enum { HLE_UPSCALE_BILINEAR, HLE_UPSCALE_FSR, HLE_UPSCALE_NEAREST, HLE_UPSCALE_I
  * submitted and presented each frame four times. */
 bool hle_present_unchanged(HleWindow *win, uint64_t key);
 
+/* The game's frame on the display is not the one last presented (a new
+ * one, or none now). */
+bool hle_present_front_new(void);
+
+/* Each refresh wants its own picture: a shader preset to take up, or the
+ * tube's subframes. */
+bool hle_present_each_refresh(void);
+
 /* Each display refresh, on the window's thread, these three in order.
  * begin: an image of win's swapchain (made or remade as the window comes,
  * goes or changes size), waiting for one: the panel's pace. *w, *h: the
@@ -67,12 +75,21 @@ int hle_present_presets_state(char *why, size_t n, uint32_t *seq);
  * simulator's subframes, each refresh presented, the first one with each
  * new frame; 1 none, the default). */
 void hle_present_set_subframes(uint32_t n);
+/* Black frame insertion (#697): of each frame's subframes, the last n black
+ * (fewer than the subframes; 0 none). */
+void hle_present_set_bfi(uint32_t n);
 /* V-Sync: 1 on (the default), 0 off (tearing), 2 adaptive (#554: on, a
  * picture that missed its refresh shown at once, torn; on while the beam
  * simulator runs): applied at the next frame */
 void hle_present_set_vsync(int mode);
 /* The frame rate shown in the window's corner, 0 none (any thread). */
 void hle_present_set_osd(float fps);
+/* The picture's calibration (#692, hw/xbox/hle/calib.h): RGB range,
+ * brightness, contrast, saturation and gamma after the game's own ramp;
+ * NULL or all 0 the picture as the game makes it (any thread; the next
+ * present). */
+struct HleCalib;
+void hle_present_set_calib(const struct HleCalib *c);
 /* Fast forward on (#404): a >> in the picture's top right corner. */
 void hle_present_set_ff(bool on);
 /* Windows: the pictures drawn for the game's frame (vk/share.h, token: its
@@ -98,6 +115,10 @@ void hle_present_set_clip(float cx, float cy);
 /* ... and how much overscan and the crop grow it, each axis (integer scaling
  * sizes the part in sight) */
 void hle_present_set_growth(float kx, float ky);
+/* Where the last refresh put the whole frame: x0, y0, x1, y1 in clip space
+ * (-1 the window's left and top edges, 1 its right and bottom), the parts
+ * overscan or the crop hide past its place included. The window's thread. */
+void hle_present_frame_rect(float r[4]);
 
 /* The overlay: the front end's interface composited over the picture by the
  * presenter itself (the in-game menu, the transitions, notices), so the

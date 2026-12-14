@@ -66,6 +66,8 @@ bool nc_option(NcOptions *o, const char *arg)
         }
     } else if ((v = value(arg, "fpscap="))) {
         o->fps_cap = atoi(v) > 0 ? atoi(v) : 0;
+    } else if ((v = value(arg, "xbe="))) {
+        nc_core_set_xbe(v);                     /* another of the disc's programs (#632) */
     } else if ((v = value(arg, "loadstate="))) {
         nc_core_set_loadstate(v);
         nc_log("xbased-app", "savestate %s", v);
@@ -80,11 +82,17 @@ bool nc_option(NcOptions *o, const char *arg)
         nc_hle_set_render_scale(atoi(v));
         nc_log("xbased-app", "render scale %sx", v);
     } else if ((v = value(arg, "shaders="))) {
+#ifndef XBASED_UWP
         o->shaders = !strcmp(v, "async") ? NC_SHADERS_ASYNC : !strcmp(v, "sync") ? NC_SHADERS_SYNC : NC_SHADERS_HYBRID;
+#endif
+        /* (the Xbox: hybrid whatever an older setting says, its one mode:
+         * asynchronous builds skipped draws, sync ones stalled every frame) */
     } else if ((v = value(arg, "asyncpipe="))) {
+#ifndef XBASED_UWP
         if (atoi(v) != 0) {
             o->shaders = NC_SHADERS_ASYNC;  /* (0: the mode as it is) */
         }
+#endif
     } else if ((v = value(arg, "precision="))) {
         (void)v;                        /* (taken and left: the GPU has one form here) */
     } else if ((v = value(arg, "prebuild="))) {
@@ -114,8 +122,7 @@ bool nc_option(NcOptions *o, const char *arg)
         o->av_pack = !strcmp(v, "standard") ? NC_AV_PACK_STANDARD
                      : !strcmp(v, "svideo") ? NC_AV_PACK_SVIDEO
                      : !strcmp(v, "scart")  ? NC_AV_PACK_SCART
-                     : !strcmp(v, "vga")    ? NC_AV_PACK_VGA
-                                            : NC_AV_PACK_HDTV;
+                                            : NC_AV_PACK_HDTV;  /* vga too: a Chihiro's own only (kernel/ex.c av_pack) */
     } else if ((v = value(arg, "audio="))) {
         /* stereo, or 5.1: the console set to Dolby Digital and the games'
          * six channels out (dev/apu/out.c) */

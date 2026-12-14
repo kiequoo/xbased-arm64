@@ -58,6 +58,8 @@
 #define PCR_STACK_BASE     0x04
 #define PCR_STACK_LIMIT    0x08
 #define PCR_CURRENT_THREAD 0x28
+#define PCR_IRQL           0x24
+#define DISPATCH_LEVEL     2
 
 /* FX_SAVE_AREA (nboxkrnl ki.hpp): FLOATING_SAVE_AREA (an FXSAVE image, 512
  * bytes, then Cr0NpxState) and 12 bytes of alignment */
@@ -533,6 +535,26 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         if (cur == k->slice_thread) {
             k->slice_thread = NULL;
         }
+        /* A wait at DISPATCH_LEVEL or above keeps its IRQL for the thread
+         * (NT's KTHREAD WaitIrql), not for the CPU: the other threads run at
+         * theirs and the idle loop runs the DPCs. Kept on the CPU, the DPC
+         * that ends the wait never ran: Virtua Cop 3 raises to DISPATCH_LEVEL,
+         * sends the base board a USB request and waits for the completion its
+         * OHCI DPC signals, and the boot stopped there. */
+        uint8_t *const irql = nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL);
+        if (cur->state == NC_T_WAITING && cur != k->isr_thread && cur != k->dpc_thread && !k->in_dpc) {
+            if (!k->in_isr && *irql >= DISPATCH_LEVEL) {
+                cur->wait_irql = *irql;
+                *irql = 0;
+            } else if (k->in_isr && k->isr_interrupted == cur && k->isr_saved_irql >= DISPATCH_LEVEL) {
+                /* an interrupt taken as the wait began: its IRQL is the one
+                 * the ISR goes back to, which the next thread ran at, and
+                 * Virtua Cop 3's loader, there at DISPATCH_LEVEL, stopped
+                 * in its own IRQL check (KeBugCheck 0x0A) */
+                cur->wait_irql = k->isr_saved_irql;
+                k->isr_saved_irql = 0;
+            }
+        }
     }
 
     k->force_switch = false;
@@ -623,12 +645,17 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
             }
         }
         nc_ps_stack_free(k, cur->stack_limit, cur->stack_base - cur->stack_limit);
+        nc_ob_thread_id_close(k, cur->ethread, nc_vm_rd32(k->vm, cur->ethread + ET_UNIQUE_THREAD));
         cur->state = NC_T_FREE;
         nc_ob_thread_gone(k, cur->ethread);
     }
     nc_frame_load(f, &next->ctx);
     next->fresh = false;
     pcr_enter(k, next);
+    if (next->wait_irql) {
+        *(uint8_t *)nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL) = next->wait_irql;    /* the IRQL it waited at */
+        next->wait_irql = 0;
+    }
     k->current = next;
     next->state = NC_T_RUNNING;
     next->run_seq = next->ready_seq;    /* its place, kept if it is switched out */
@@ -682,12 +709,17 @@ static uint64_t PsCreateSystemThreadEx(NcKernel *k, NcFrame *f, const uint32_t *
     }
     nc_context_init(k->cpu, &t->ctx, eip, esp);
 
+    /* its id first, a handle of the thread (ob.c), then the handle asked for */
+    const uint32_t id = nc_ob_thread_id(k, t->ethread);
+    if (id) {
+        nc_vm_wr32(k->vm, t->ethread + ET_UNIQUE_THREAD, id);
+    }
     uint32_t h = nc_ob_handle(k, t->ethread, NC_OB_THREAD);
     if (a[0]) {
         nc_vm_wr32(k->vm, a[0], h);
     }
     if (a[4]) {
-        nc_vm_wr32(k->vm, a[4], t->id);
+        nc_vm_wr32(k->vm, a[4], id ? id : t->id);
     }
     t->state = NC_T_READY;
     t->suspend = (a[7] & 0xff) ? 1 : 0;

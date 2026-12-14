@@ -11,11 +11,16 @@
 #include "hw/xbox/hle/vk/retire.h"
 
 #define T (g_hvk.t)
-#define HLE_MAX_VK_SURF 256
+/* The decoder's objects (pb/pbdraw.c: MAX_OBJS targets, and the cubes' and
+ * mipmaps' on top) and the ones parked until the recording that used them
+ * is submitted. The loops go as far as the highest slot used so far
+ * (g_surf_top), so a game that never needs more pays for none of it. */
+#define HLE_MAX_VK_SURF 1024
 
 #define HLE_MAX_VIEW_RETIRE 128
 
 static HleVkSurf g_surf[HLE_MAX_VK_SURF];
+static unsigned g_surf_top;         /* one past the highest slot used */
 
 /* Lookup by id (several per draw): a hint by id (vk/idhint.h), set only
  * while that surface is live (unhint takes it away when it is parked or
@@ -211,7 +216,7 @@ static void destroy_now(HleVkSurf *s)
     if (s->cube_view) {
         T.vkDestroyImageView(g_hvk.dev, s->cube_view, NULL);
     }
-    for (unsigned i = 0; s->img && s->general && i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; s->img && s->general && i < g_surf_top; i++) {
         HleVkSurf *v = &g_surf[i];
         if (v->alive && v->d.parent == s->id && v->owner_img == s->img) {
             if (v->view) {                      /* last used before the owner was parked */
@@ -248,7 +253,7 @@ HleVkSurf *hle_surf_get(uint32_t id)
     if (hle_idhint_missed(&g_surf_hint, id)) {
         return NULL;
     }
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (surf_live(&g_surf[i], id)) {
             hle_idhint_set(&g_surf_hint, id, i + 1);
             return &g_surf[i];
@@ -322,6 +327,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
     for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
         if (!g_surf[i].alive) {
             s = &g_surf[i];
+            g_surf_top = MAX(g_surf_top, i + 1);
             memset(s, 0, sizeof(*s));
             s->alive = true;
             s->id = d->id;
@@ -369,7 +375,7 @@ static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
         /* what holds the table: live surfaces by size / format / kind */
         struct { uint32_t w, h, f, k, n; } hist[24];
         unsigned nh = 0, parked = 0;
-        for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+        for (unsigned i = 0; i < g_surf_top; i++) {
             const HleVkSurf *q = &g_surf[i];
             parked += q->destroy_after != 0;
             uint32_t k = q->d.parent ? 2 : q->general ? 1 : 0;
@@ -516,7 +522,7 @@ static void down_gone(const HleRetired *e, void *ctx);
 
 void hle_surf_stamp_parked(uint64_t value)
 {
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (g_surf[i].alive && g_surf[i].destroy_after == HLE_SURF_PARKED) {
             g_surf[i].destroy_after = value;
         }
@@ -531,7 +537,7 @@ void hle_surf_stamp_parked(uint64_t value)
 
 void hle_surf_reap(uint64_t completed)
 {
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         HleVkSurf *s = &g_surf[i];
         if (s->alive && s->destroy_after && s->destroy_after != HLE_SURF_PARKED &&
             s->destroy_after <= completed) {
@@ -690,11 +696,12 @@ void hle_surf_destroy_all(void)
     memset(g_down, 0, sizeof(g_down));
     hle_retire_stamp(&g_down_retire, 0);            /* (the device is idle: all of them) */
     hle_retire_reap(&g_down_retire, HLE_RETIRE_PARKED - 1, down_gone, NULL);
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (g_surf[i].alive) {
             destroy_now(&g_surf[i]);
         }
     }
+    g_surf_top = 0;
     for (unsigned i = 0; i < HLE_MAX_VIEW_RETIRE; i++) {
         if (g_vretire[i].v) {
             T.vkDestroyImageView(g_hvk.dev, g_vretire[i].v, NULL);
@@ -745,9 +752,16 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
         return;
     }
     o->rec_gen = g_rec_gen;
-    s->layout = VK_IMAGE_LAYOUT_GENERAL;
     if (o->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        /* levels and faces never rendered read as zero, not stale memory */
+        /* levels and faces never rendered read as zero, not stale memory.
+         * Looked at before s is marked: s is the owner itself when its own
+         * levels are copied into (mips_of_targets) or it is sampled before
+         * any view drew, and marked first it never left UNDEFINED; its
+         * copies and samples went on in GENERAL over an image the GPU had
+         * never set up, whose texels a driver may read as anything (the
+         * validation layer's VUID-vkCmdDraw-None-09600). NBA Inside Drive
+         * 2004's crowd, mip levels the game draws of its spectators, came
+         * and went on an AMD card (#712). */
         barrier_range(cb, o->img, o->aspect, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_GENERAL, 0, o->nlevels, 0, o->nfaces);
         VkImageSubresourceRange all = { o->aspect, 0, o->nlevels, 0, o->nfaces };
@@ -761,6 +775,7 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
         o->layout = VK_IMAGE_LAYOUT_GENERAL;
         o->dirty = ~0ull;
     }
+    s->layout = VK_IMAGE_LAYOUT_GENERAL;
     uint32_t level = s->d.parent ? s->d.level : 0, face = s->d.parent ? s->d.face : 0;
     if (to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
         to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
@@ -933,7 +948,9 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
         VK_COMPONENT_SWIZZLE_A };
     const bool b8 = s->fmt == VK_FORMAT_R8_UNORM;   /* an 8-bit target: A8's or AL8's channels */
-    if (!ord || ord > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
+    const bool xa = (ord & HLE_SURF_ORD_XA) && !b8; /* (its alpha 1) */
+    const uint32_t o = ord & ~HLE_SURF_ORD_XA;
+    if ((!o && !xa) || o > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
         (s->fmt != VK_FORMAT_B8G8R8A8_UNORM && !b8) || !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         return VK_NULL_HANDLE;
     }
@@ -945,12 +962,15 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview = VK_NULL_HANDLE;
     VkComponentSwizzle c[4];
     for (unsigned i = 0; i < 4; i++) {
-        c[i] = k_chan[k_byte[ord][i]];
+        c[i] = k_chan[k_byte[o][i]];
         if (c[i] == VK_COMPONENT_SWIZZLE_A && hle_surf_x_alpha(s)) {
             c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* X8R8G8B8: alpha 1, as its own view */
         }
+        if (xa && i == 3) {
+            c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* the texture's format has none */
+        }
         if (b8) {
-            c[i] = ord == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
+            c[i] = o == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
         }
     }
     VkImageViewCreateInfo vci = {
@@ -969,7 +989,7 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     if (b8 && s_b8 < 8) {
         s_b8++;
         hle_log("xbased-hle-back", "surface %u: %ux%u 8-bit target read as %s (first 8 logged)", s->id, s->d.w,
-                s->d.h, ord == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
+                s->d.h, o == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
     }
     return s->oview;
 }

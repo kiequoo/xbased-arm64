@@ -78,12 +78,14 @@
 #define NV_PTIMER_TIME_0    0x009400u
 #define NV_PTIMER_TIME_1    0x009410u
 #define NV_PTIMER_ALARM_0   0x009420u
+#define NV_PFB_CFG0         0x100200u
 #define NV_PFB_CSTATUS      0x10020Cu
 #define NV_PFB_WBC          0x100410u
 #define NV_PCRTC_INTR_0     0x600100u
 #define NV_PCRTC_INTR_EN_0  0x600140u
 #define NV_PCRTC_START      0x600800u
 #define NV_PCRTC_RASTER     0x600808u
+#define NV_PRAMDAC_NVPLL_COEFF 0x680500u
 
 #define PMC_INTR_PCRTC   (1u << 24)
 #define PMC_INTR_PTIMER  (1u << 20)
@@ -167,6 +169,8 @@ static unsigned g_pick_n;
 /* Push-buffer mode (hle_host_pb_mode): the HLE consumes channel 0's FIFO. */
 static bool g_pbmode;
 static void flip_waits(void);
+static int64_t wrap_half(int64_t x, int64_t pd);
+#define JUMP_WATCH 16
 
 /* debug: NC_NV2A_CENSUS=1 / debug.xbased.nvcensus=1 at boot: the registers the
  * guest reads and writes, by offset: each new one logged as it first comes
@@ -697,12 +701,33 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
 
 void nc_dev_nv2a_display_vsync(uint64_t ns)
 {
-    const uint64_t last = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
+    uint64_t last = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    /* Windows: the compositor's wakes (app/vsync.c DwmFlush) on a laptop's
+     * Intel GPU now and then came a good part of a refresh off the ones
+     * before, from then on, the panel's refreshes going on as before (the
+     * period they measured stayed the panel's, 16.68 ms, those intervals
+     * left out of it). Kept to where they went, the vblank moved with each
+     * of them: Crash Bandicoot at 60.2 fps beside a 59.95 Hz panel, a frame
+     * too many every 4 s, and the presenter's pickups seen jumping each time,
+     * the vblank held and let go in turn (#616). Simulated on a 60 Hz panel
+     * (the wakes 6 ms earlier every 90): 60.2 to 60.3 fps and 247 turns in
+     * 60 s, 59.7 to 59.8 with them later. A wake more than a quarter of a
+     * refresh off the whole periods since the one before moves the timeline
+     * the vsyncs are kept on no more: the vblank and the pickups stay on the
+     * panel's, as its period does (60.0 fps both ways, 1 turn). */
+    static uint64_t s_raw;      /* the last wake as it came */
+    static int64_t s_moved;     /* how far the wakes moved since the first, all told (within half a refresh) */
+    static int64_t s_jump, s_since;     /* the last move, and the wakes' offsets since it */
+    static unsigned s_watch;    /* the wakes left to see whether it stays */
+    last = s_raw ? s_raw : last;
+    s_raw = ns;
+#endif
     if (last && ns > last) {
         const uint64_t d = ns - last;
         /* the estimate (0: being measured; the published one stays meanwhile) */
         static uint64_t s_p, s_first[9];
-        static unsigned s_nfirst, s_off;
+        static unsigned s_nfirst, s_off, s_odd;
         uint64_t p = s_p;
         const uint64_t pc = p ? p : __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
         /* a callback that came late spans whole periods */
@@ -727,11 +752,23 @@ void nc_dev_nv2a_display_vsync(uint64_t ns)
                 }
             }
         } else if (n >= 1 && n <= 4 && one > 5000000ull && one < 50000000ull) {
-            /* every interval, as it was: a wake's lateness counts in the one
-             * before it and against the one after, and the average keeps
-             * clear of it (taken only near whole periods, vsyncs up to 4 ms
-             * late gave 16.0 to 17.2 ms against 16.6 to 16.8) */
-            p = p + ((int64_t)one - (int64_t)p) / 16;
+            if (llabs((int64_t)d - (int64_t)(n * pc)) <= (int64_t)(pc / 4)) {
+                /* every interval, as it was: a wake's lateness counts in the
+                 * one before it and against the one after, and the average
+                 * keeps clear of it (taken only near whole periods, vsyncs up
+                 * to 4 ms late gave 16.0 to 17.2 ms against 16.6 to 16.8).
+                 * Not one and a half: the Xbox's display, variable refresh
+                 * allowed, now and then moves its vsyncs half a refresh after
+                 * a present (25.2 ms between two at 16.8), and counted as one
+                 * refresh, or two of 12.6, that put the period 0.5 ms off at
+                 * once and the vblank off the display (17.2 ms). */
+                p = p + ((int64_t)one - (int64_t)p) / 16;
+                s_odd = 0;
+            } else if (++s_odd >= 64) {
+                p = 0;          /* none near whole periods for a while: measured again */
+                s_nfirst = 0;
+                s_odd = 0;
+            }
         }
         /* A period a whole part of the display mode's (the first interval a
          * short one, the rest counted two to one since): the mode's. Off it
@@ -745,6 +782,16 @@ void nc_dev_nv2a_display_vsync(uint64_t ns)
             while (j <= 4 && llabs((int64_t)(j * p) - (int64_t)nominal) > (int64_t)(nominal / 50)) {
                 j++;
             }
+#ifdef __linux__
+            /* Linux: the vsyncs are the presents' completions, a 30 fps
+             * game's one every second refresh: a whole number of the mode's
+             * periods, the mode's */
+            const uint64_t k = (p + nominal / 2) / nominal;
+            if (j > 4 && k >= 2 && k <= 4 && llabs((int64_t)p - (int64_t)(k * nominal)) <= (int64_t)(k * nominal / 50)) {
+                p /= k;
+                j = 1;
+            }
+#endif
             if (j <= 4) {
                 p *= j;
                 s_off = 0;
@@ -763,7 +810,36 @@ void nc_dev_nv2a_display_vsync(uint64_t ns)
         /* the refreshes since the first (cap_refresh_slot) */
         __atomic_store_n(&g_disp_refreshes, __atomic_load_n(&g_disp_refreshes, __ATOMIC_RELAXED) + n,
                          __ATOMIC_RELEASE);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+        /* A wake late and the next ones back (a loaded PC's thread, on time
+         * again at once or over a few) is no move: its jump undone when the
+         * wakes after it make up for it within JUMP_WATCH, kept when they
+         * don't (one 5 ms late and the next 3 ms every 30: 60.0 fps, as
+         * without this). Not under 3 ms (above 166 Hz a quarter of a refresh
+         * is a wake's own lateness). */
+        const int64_t off = pc ? (int64_t)d - (int64_t)(n * pc) : 0;
+        const int64_t big = (int64_t)pc / 4 > 3000000 ? (int64_t)pc / 4 : 3000000;
+        bool back = false;
+        if (s_watch) {
+            s_since += off;
+            if (llabs(s_since) <= big / 2) {
+                s_moved = wrap_half(s_moved - s_jump, (int64_t)pc);
+                s_watch = 0;
+                back = true;
+            } else {
+                s_watch--;
+            }
+        }
+        if (!back && pc && llabs(off) > big) {
+            s_moved = wrap_half(s_moved + off, (int64_t)pc);
+            s_jump = s_since = off;
+            s_watch = JUMP_WATCH;
+        }
+#endif
     }
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    ns = (uint64_t)((int64_t)ns - s_moved);
+#endif
     __atomic_store_n(&g_disp_vsync_ns, ns, __ATOMIC_RELEASE);
 }
 
@@ -788,6 +864,11 @@ void hle_host_display_sync(uint64_t vsync_ns, uint64_t period_ns, uint64_t lead_
 bool hle_host_vblank_timed(void)
 {
     return nc_dev_nv2a_vblank_timed();
+}
+
+void hle_host_display_vsync(uint64_t vsync_ns)
+{
+    nc_dev_nv2a_display_vsync(vsync_ns);
 }
 
 void nc_dev_nv2a_display_nominal(uint64_t period_ns)
@@ -955,14 +1036,20 @@ static uint64_t grid_at_or_after(uint64_t t, uint64_t vs, uint64_t pd, int64_t a
  * refreshes of a 144 Hz display (20.8 ms) or five of 240 Hz: it ran at 48
  * fps, 4 % slow (Crash Bandicoot's European disc at Original). */
 #ifdef XBASED_UWP
-/* The Xbox: its clock has the console's 60 Hz output at 59.44 Hz, 0.84 %
- * off the 59.94 Hz vblank, too near 1 % to keep to it surely */
-#define LOCK_PART 50
+/* The Xbox: 4 %. The vsyncs an app gets (WaitForVBlank) are the console's
+ * compositor's, not the HDMI output's: its own clock, 59.94 Hz on one launch
+ * and 59.6, 59.4 or 58.4 on another (16.68 to 17.13 ms; the output at 119.88
+ * Hz or asked for 59.94 alike), and what a variable refresh display shows.
+ * At 2 % the vblank ran free on the 58.4 Hz launches, a frame dropped every
+ * 0.6 s. Kept to them, a title paced by its vblank runs that much slower
+ * (2.7 % at most seen) and steady. */
+#define LOCK_PART 25
 #else
 #define LOCK_PART 100
 #endif
 
 static unsigned g_vblank_k;     /* the display's refreshes a vblank, locked (0: not) */
+static unsigned g_lock_max = 4; /* ... at most (nc_dev_nv2a_set_lock_max) */
 
 static uint64_t place_vblank(uint64_t prev, bool *locked, bool *timed)
 {
@@ -974,7 +1061,8 @@ static uint64_t place_vblank(uint64_t prev, bool *locked, bool *timed)
         return prev + frame;                /* no panel's vsyncs to keep to: free running */
     }
     const uint64_t k = (frame + pd / 2) / pd;
-    if (k < 1 || k > 4 || llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / LOCK_PART)) {
+    if (k < 1 || k > __atomic_load_n(&g_lock_max, __ATOMIC_RELAXED) ||
+        llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / LOCK_PART)) {
         return prev + frame;                /* 90 Hz and the like: free running */
     }
     *locked = true;
@@ -1005,6 +1093,11 @@ static uint64_t next_vblank(uint64_t prev)
         __atomic_store_n(&g_vblank_k, 0u, __ATOMIC_RELAXED);
     }
     return next;
+}
+
+void nc_dev_nv2a_set_lock_max(unsigned k)
+{
+    __atomic_store_n(&g_lock_max, k < 4 ? 4u : k > 8 ? 8u : k, __ATOMIC_RELAXED);
 }
 
 unsigned nc_dev_nv2a_vblank_refreshes(void)
@@ -1061,6 +1154,7 @@ int nc_dev_nv2a_title_pace_mode(uint32_t title_id, const char *name)
 void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name)
 {
     hle_kelvin_title(title_id, name);
+    hle_pb_title(title_id, name);
     g_own_pace = nc_dev_nv2a_title_pace_mode(title_id, name);
     if (g_own_pace) {
         nc_log("xbased-native", "nv2a: the frame rate stays %08x's own (%s): uncapped, its threads race",
@@ -1594,6 +1688,12 @@ void nc_dev_nv2a_init(void)
     g_regs = calloc(1, NV2A_SIZE + 16); /* pages are touched only where the guest writes (a word of slack past the end) */
     nc_wr32(g_regs + NV_PMC_BOOT_0, 0x02A000A1u);
     nc_wr32(g_regs + NV_PFB_CSTATUS, 64u << 20);
+    /* What the console's own start-up leaves in them, for code that programs
+     * the chip itself rather than through D3D (pbkit checks both before it
+     * sets its channel up, and gives up on a core clock that isn't the
+     * console's 233.33 MHz: 16.67 MHz * 28 / 2). */
+    nc_wr32(g_regs + NV_PFB_CFG0, 3);                       /* memory partitions */
+    nc_wr32(g_regs + NV_PRAMDAC_NVPLL_COEFF, 0x00011C01u);  /* P 1, N 28, M 1 */
     char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.nvcensus", v);
     const char *e = getenv("NC_NV2A_CENSUS");
@@ -1611,15 +1711,24 @@ void nc_dev_nv2a_init(void)
  * times this; a frame-locked title paced by vblanks then runs that much
  * faster unless the mod halves its steps. */
 static unsigned g_mode_hz = 60, g_vblank_mul = 1;
+static bool g_pal60_vblank;     /* a 50 Hz mode's vblank at 60 Hz (nc_dev_nv2a_pal60_vblank) */
 
 void nc_dev_nv2a_refresh(unsigned hz)
 {
     g_mode_hz = hz == 50 ? 50 : 60;
-    const uint64_t f = (hz == 50 ? 20000000ull : FRAME_NS) / g_vblank_mul;
+    const unsigned run = g_mode_hz == 50 && g_pal60_vblank ? 60 : g_mode_hz;
+    const uint64_t f = (run == 50 ? 20000000ull : FRAME_NS) / g_vblank_mul;
     if (__atomic_exchange_n(&g_frame_ns, f, __ATOMIC_RELAXED) != f) {
-        nc_log("xbased-native", "nv2a: vblank at %u Hz (the video mode%s)", g_mode_hz * g_vblank_mul,
+        nc_log("xbased-native", "nv2a: vblank at %u Hz (the video mode%s%s)", run * g_vblank_mul,
+               run != g_mode_hz ? " at 50 Hz, PAL-60's rate" : "",
                g_vblank_mul > 1 ? ", a mod's rate" : "");
     }
+}
+
+void nc_dev_nv2a_pal60_vblank(bool on)
+{
+    g_pal60_vblank = on;
+    nc_dev_nv2a_refresh(g_mode_hz);
 }
 
 /* A standard-definition or 480p mode's width by its timing (the AV mode's

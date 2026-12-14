@@ -51,8 +51,11 @@
 #define E_OFFSET 0xABE80000ull      /* the E: partition (Partition1) on the disk */
 #define E_SIZE 0x1312D6000ull
 #define MAX_FILE (128u << 20)
-#define MAX_TITLES 512
-#define MAX_FILES 8192
+/* A console's E:\UDATA holds a folder per game it ever saved: a well-used
+ * one had more than 512 (#721), and the titles past the list were copied
+ * but never re-signed. */
+#define MAX_TITLES 4096
+#define MAX_FILES 32768
 
 static uint32_t rd32le(const uint8_t *p)
 {
@@ -129,7 +132,7 @@ static bool eeprom_hd_key(const uint8_t *e, uint8_t key[16])
 static bool bios_cert_key(const uint8_t *mcpx, size_t mn, const uint8_t *flash, size_t fn, uint8_t key[16])
 {
     enum { BL_SIZE = 0x6000, BL_END = 0x200, RC4_AT = 0x1A5 };
-    if (mn != 512 || fn < 0x40000) {
+    if (mn != 512 || fn < BL_SIZE + BL_END) {
         return false;
     }
     uint8_t *bl = malloc(BL_SIZE);
@@ -160,6 +163,65 @@ static bool bios_cert_key(const uint8_t *mcpx, size_t mn, const uint8_t *flash, 
     }
     free(bl);
     return found;
+}
+
+/* SHA-1 of the MCPX 1.0 boot ROM's RC4 key (its bytes 0x1A5-0x1B4), the
+ * boot ROM xemu runs: a boot ROM without it opens no BIOS here. */
+static const uint8_t k_mcpx10_key_sha1[20] = {0xd9, 0xff, 0xec, 0xb1, 0xda, 0x78, 0xa4, 0x02, 0xe1, 0x1d,
+                                              0xde, 0x3e, 0x98, 0x52, 0x65, 0x20, 0x87, 0x4d, 0x83, 0xef};
+
+/* The certificate key from xemu's boot ROM and BIOS (paths from its
+ * xemu.toml, "" not named); none: why, for the log and the message. The
+ * key is the same on every retail Xbox, so any BIOS that boots in xemu
+ * gives it; an Xbox v1.1 or later's own BIOS (kernels 4817 to 5838) has
+ * its 2BL opened by a flash loader under the MCPX 1.1's key instead, and
+ * can't be read with the MCPX 1.0's. */
+static bool cert_from_files(const char *mcpxp, const char *flashp, uint8_t key[16], char *why, size_t wn)
+{
+    why[0] = 0;
+    /* the files by their names (the message shows it; the log has xemu.toml's paths) */
+    const char *ms = strrchr(mcpxp, '/'), *mb = strrchr(mcpxp, '\\');
+    const char *fs = strrchr(flashp, '/'), *fb = strrchr(flashp, '\\');
+    const char *mname = (mb > ms ? mb : ms) ? (mb > ms ? mb : ms) + 1 : mcpxp;
+    const char *fname = (fb > fs ? fb : fs) ? (fb > fs ? fb : fs) + 1 : flashp;
+    if (!mcpxp[0]) {
+        snprintf(why, wn, "xemu.toml names no boot ROM (bootrom_path)");
+        return false;
+    }
+    if (!flashp[0]) {
+        snprintf(why, wn, "xemu.toml names no BIOS (flashrom_path)");
+        return false;
+    }
+    size_t mn = 0, fn = 0;
+    uint8_t *mcpx = SDL_LoadFile(mcpxp, &mn);
+    uint8_t *flash = mcpx ? SDL_LoadFile(flashp, &fn) : NULL;
+    bool ok = false;
+    if (!mcpx) {
+        snprintf(why, wn, "the boot ROM %s can't be read", mname);
+    } else if (!flash) {
+        snprintf(why, wn, "the BIOS %s can't be read", fname);
+    } else if (mn != 512) {
+        snprintf(why, wn, "the boot ROM %s is %zu bytes, not the 512 of the MCPX 1.0 boot ROM", mname, mn);
+    } else {
+        uint8_t h[20];
+        NcSha1 sh;
+        nc_sha1_init(&sh);
+        nc_sha1_update(&sh, mcpx + 0x1A5, 16);
+        nc_sha1_final(&sh, h);
+        if (memcmp(h, k_mcpx10_key_sha1, sizeof(h))) {
+            snprintf(why, wn, "the boot ROM %s isn't the MCPX 1.0 one xemu uses (an MCPX 1.1 or a damaged dump)", mname);
+        } else if (fn < 0x40000) {
+            snprintf(why, wn, "the BIOS %s is %zu bytes, less than a BIOS's 256 KiB", fname, fn);
+        } else if (!(ok = bios_cert_key(mcpx, mn, flash, fn, key))) {
+            snprintf(why, wn,
+                     "the BIOS %s doesn't open with the MCPX 1.0 boot ROM (an Xbox v1.1 or later's own BIOS, kernels "
+                     "4817 to 5838, doesn't; any BIOS that boots in xemu does, the key is the same on every Xbox)",
+                     fname);
+        }
+    }
+    SDL_free(mcpx);
+    SDL_free(flash);
+    return ok;
 }
 
 /* xbased's kernel's HD key for the EEPROM it keeps as <hdd>/eeprom.bin (ex.c):
@@ -502,6 +564,7 @@ typedef struct Run {
     int nfiles;
     uint32_t titles[MAX_TITLES];
     int ntitles;
+    bool titles_full, files_full;   /* more than the lists hold: the rest copied, not re-signed */
     bool failed;
     char err[512];
     FILE *log;                      /* <data>/xemu_import.log: each file's outcome */
@@ -516,6 +579,8 @@ static void add_title(Run *r, uint32_t id)
     }
     if (r->ntitles < MAX_TITLES) {
         r->titles[r->ntitles++] = id;
+    } else {
+        r->titles_full = true;
     }
 }
 
@@ -572,6 +637,8 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
         set_time(p, e[i].written);
         if (r->nfiles < MAX_FILES) {
             snprintf(r->files[r->nfiles++], sizeof(r->files[0]), "%s", rp);
+        } else {
+            r->files_full = true;
         }
     }
     free(buf);
@@ -583,10 +650,14 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
 typedef struct Keys {
     uint8_t cert[16], src_hd[16], dst_hd[16];
     bool have_cert;
+    char why[400];                  /* !have_cert: why (cert_from_files) */
     /* per title: its auth key (HMAC(cert, title's signature key)[0:16]) */
     uint32_t ids[MAX_TITLES];
     uint8_t auth[MAX_TITLES][16];
     bool have[MAX_TITLES];
+    /* ... from another game's alternate title, for those none has as its own */
+    uint8_t alt[MAX_TITLES][16];
+    bool alt_have[MAX_TITLES];
     int n;
 } Keys;
 
@@ -603,8 +674,9 @@ static void title_keys(Run *r, Keys *k)
 {
     k->n = r->ntitles;
     memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
-    bool alt_have[MAX_TITLES] = {0};
-    uint8_t alt[MAX_TITLES][16];
+    bool *alt_have = k->alt_have;
+    uint8_t(*alt)[16] = k->alt;
+    memset(k->alt_have, 0, sizeof(k->alt_have));
     for (int pass = 0; pass < 2; pass++) {
         const int games = lib_count();
         for (int gi = 0; gi < games; gi++) {
@@ -667,6 +739,7 @@ typedef struct Hit {
     int holder;             /* -1: the signature is in this file; else in that file of the list */
     uint32_t off;
     int title;              /* its title's index in the keys */
+    bool zeroed;            /* [a, b) holds the signature's place, zeros while it's signed */
 } Hit;
 
 static uint8_t *load(const char *p, size_t *n)
@@ -890,6 +963,119 @@ static int find_header_sigs(int fi, const uint8_t *d, uint32_t n, const uint8_t 
     return k;
 }
 
+/* Signatures in a signed header over the blocks after it (EA's games:
+ * "20CM", the header [0, 56) signed at 56, and in it at 0x10 the signature
+ * of the 192-byte block after it, at 0x24 that of the data after that, the
+ * two sizes at 8 and 12; the header's own the only one found before, the
+ * other two left xemu's: Def Jam: Fight for NY, SSX On Tour, the Need for
+ * Speed games damaged, #646). A slot in the header before its signature at
+ * hdr, over [s, s + v) or [s, end), s the header's end or that past one
+ * block, v a size the header holds. Into hits (up to max); how many. */
+#define BLOCK_SIZES 14
+static int find_block_sigs(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16],
+                           uint32_t hdr, Hit *hits, int max)
+{
+    const uint32_t s0 = hdr + 20;
+    if (hdr < 24 || s0 >= n) {
+        return 0;
+    }
+    uint32_t v[BLOCK_SIZES];
+    int nv = 0;
+    for (uint32_t o = 0; o + 4 <= hdr && nv < BLOCK_SIZES; o += 4) {
+        const uint32_t x = rd32le(d + o);
+        if (x >= 4 && x <= n - s0) {
+            v[nv++] = x;
+        }
+    }
+    uint32_t span[1 + BLOCK_SIZES * (BLOCK_SIZES + 2)][2];
+    int ns = 0;
+    span[ns][0] = s0;
+    span[ns++][1] = n;
+    for (int i = 0; i < nv; i++) {
+        const uint32_t s1 = s0 + v[i];
+        span[ns][0] = s0;
+        span[ns++][1] = s1;
+        if (s1 < n) {
+            span[ns][0] = s1;
+            span[ns++][1] = n;
+            for (int j = 0; j < nv; j++) {
+                if (v[j] <= n - s1) {
+                    span[ns][0] = s1;
+                    span[ns++][1] = s1 + v[j];
+                }
+            }
+        }
+    }
+    int k = 0;
+    uint32_t taken = 0;                         /* the header's slots found (a bit each 4 bytes) */
+    uint64_t hashed = 0;                        /* (a big file isn't hashed hundreds of times) */
+    for (int i = 0; i < ns && k < max && hashed < (256u << 20); i++) {
+        bool dup = false;
+        for (int j = 0; j < i; j++) {
+            dup |= span[j][0] == span[i][0] && span[j][1] == span[i][1];
+        }
+        if (dup) {
+            continue;
+        }
+        hashed += span[i][1] - span[i][0];
+        uint8_t sig[2][20];
+        hmac(auth, 16, d + span[i][0], span[i][1] - span[i][0], sig[ROAM]);
+        hmac(hd, 16, sig[ROAM], 20, sig[NOROAM]);
+        for (uint32_t q = 0; q + 20 <= hdr && q / 4 < 32 && k < max; q += 4) {
+            if (taken & (1u << (q / 4))) {
+                continue;
+            }
+            for (int kind = 0; kind < 2; kind++) {
+                if (!memcmp(d + q, sig[kind], 20)) {
+                    hits[k++] = (Hit){fi, span[i][0], span[i][1], kind, -1, q};
+                    taken |= 1u << (q / 4);
+                    break;
+                }
+            }
+        }
+    }
+    return k;
+}
+
+/* A signature over the whole file (or before its padding) with its own
+ * place in it zeros while signed: Neversoft's Tony Hawk games, the place
+ * the file's first 20 bytes (THUG, THUG 2, American Wasteland: "no
+ * signature found", the saves left xemu's, #646). */
+static bool find_sig_zeroed(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16], Hit *hit)
+{
+    uint8_t *z = malloc(n);
+    if (!z) {
+        return false;
+    }
+    memcpy(z, d, n);
+    const uint32_t ms[3] = {n, unpadded(d, n, 0), unpadded(d, n, 0x20)};
+    bool found = false;
+    for (int mi = 0; mi < 3 && !found; mi++) {
+        const uint32_t m = ms[mi];
+        if (m <= 40 || (mi >= 1 && m == ms[0]) || (mi == 2 && m == ms[1])) {
+            continue;
+        }
+        const uint32_t ps[4] = {0, 4, m - 24, m - 20};
+        for (int pi = 0; pi < 4 && !found; pi++) {
+            const uint32_t p = ps[pi];
+            uint8_t sig[2][20];
+            memset(z + p, 0, 20);
+            hmac(auth, 16, z, m, sig[ROAM]);
+            hmac(hd, 16, sig[ROAM], 20, sig[NOROAM]);
+            memcpy(z + p, d + p, 20);
+            for (int kind = 0; kind < 2 && !found; kind++) {
+                if (!memcmp(d + p, sig[kind], 20)) {
+                    *hit = (Hit){fi, 0, m, kind, -1, p};
+                    hit->zeroed = true;
+                    found = true;
+                }
+            }
+        }
+    }
+    free(z);
+    return found;
+}
+
 static int cmp_span(const void *x, const void *y)
 {
     const Hit *a = x, *b = y;
@@ -903,7 +1089,7 @@ static int cmp_span(const void *x, const void *y)
  * console's, for a memory unit's image taken out). */
 static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xemu)
 {
-    Hit *hits = calloc((size_t)r->nfiles * 3 + 1, sizeof(Hit));
+    Hit *hits = calloc((size_t)r->nfiles * 6 + 1, sizeof(Hit));
     int nh = 0;
     bool nokey[MAX_TITLES] = {0};
     for (int fi = 0; hits && fi < r->nfiles; fi++) {
@@ -966,25 +1152,61 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
                 hits[nh + i].b, hits[nh + i].off);
         }
         nh += nhead;
+        for (int i = nh - nhead, end = nh, left = 3; i < end; i++) {   /* (6 a file at most, with the two and one) */
+            const int nb = find_block_sigs(fi, d, (uint32_t)n, auth, hd, hits[i].off, hits + nh, left);
+            left -= nb;
+            for (int j = 0; j < nb; j++) {
+                hits[nh + j].title = ti;
+                LOG("%s: %s signature of [%u, %u) at %u, in its header\n", rel,
+                    hits[nh + j].kind == NOROAM ? "console" : "roaming", hits[nh + j].a, hits[nh + j].b, hits[nh + j].off);
+            }
+            nh += nb;
+        }
         if (!found && !nhead) {
-            found = find_sig_wide(fi, d, (uint32_t)n, auth, hd, &h);
+            found = find_sig_zeroed(fi, d, (uint32_t)n, auth, hd, &h) || find_sig_wide(fi, d, (uint32_t)n, auth, hd, &h);
             h.title = ti;
         }
         if (found) {
             hits[nh++] = h;
-            LOG("%s: %s signature of [%u, %u) at %s+%u\n", rel, h.kind == NOROAM ? "console" : "roaming", h.a, h.b,
-                h.holder >= 0 ? r->files[h.holder] : "itself", h.off);
+            LOG("%s: %s signature of [%u, %u) at %s+%u%s\n", rel, h.kind == NOROAM ? "console" : "roaming", h.a, h.b,
+                h.holder >= 0 ? r->files[h.holder] : "itself", h.off, h.zeroed ? " (its place zeros)" : "");
         } else if (!nhead) {
             rep->unsigned_files++;
             LOG("%s: no signature found (%u bytes)\n", rel, (unsigned)n);
         }
         SDL_free(d);
     }
-    /* a signature over another one's place after it (narrower ranges first),
-     * and a file holding others' signatures signs itself last, over theirs */
+    /* a signature over another one's place after it (narrower ranges first,
+     * and none before the ones in its range: EA's header over the two in
+     * it), and a file holding others' signatures signs itself last, over
+     * theirs */
     qsort(hits, (size_t)nh, sizeof(Hit), cmp_span);
-    for (int pass = 0; pass < 2; pass++) {
+    int *ord = calloc((size_t)nh + 1, sizeof(int));
+    bool *placed = calloc((size_t)nh + 1, 1);
+    for (int no = 0; ord && placed && no < nh;) {
+        bool any = false;
         for (int i = 0; i < nh; i++) {
+            bool wait = false;
+            for (int j = 0; j < nh && !placed[i] && !wait; j++) {
+                wait = j != i && !placed[j] && hits[j].holder < 0 && hits[j].file == hits[i].file &&
+                       hits[j].off < hits[i].b && hits[j].off + 20 > hits[i].a;
+            }
+            if (!placed[i] && !wait) {
+                placed[i] = true;
+                ord[no++] = i;
+                any = true;
+            }
+        }
+        for (int i = 0; i < nh && !any; i++) {
+            if (!placed[i]) {           /* (a ring of them: the rest as they are) */
+                placed[i] = true;
+                ord[no++] = i;
+            }
+        }
+    }
+    for (int pass = 0; ord && placed && pass < 2; pass++) {
+        for (int oi = 0; oi < nh; oi++) {
+            const int i = ord[oi];
             bool holder = false;
             for (int j = 0; j < nh; j++) {
                 holder |= hits[j].holder == hits[i].file;
@@ -1001,6 +1223,9 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
                 continue;
             }
             uint8_t sig[20], nr[20];
+            if (hits[i].zeroed) {
+                memset(d + hits[i].off, 0, 20);
+            }
             hmac(to_xemu ? k->auth[hits[i].title] : k_zero, 16, d + hits[i].a, hits[i].b - hits[i].a, sig);
             if (hits[i].kind == NOROAM) {
                 hmac(to_xemu ? k->src_hd : k->dst_hd, 16, sig, 20, nr);
@@ -1017,6 +1242,8 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
     for (int i = 0; i < k->n; i++) {
         rep->no_key += nokey[i];
     }
+    free(ord);
+    free(placed);
     free(hits);
 }
 
@@ -1146,7 +1373,7 @@ static int import_thread(void *arg)
     toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
     toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
     /* the keys: xemu's console's, and this one's */
-    size_t en = 0, mn = 0, fn = 0;
+    size_t en = 0;
     uint8_t *ee = SDL_LoadFile(eep, &en);
     if (!ee || en < 0x30 || !eeprom_hd_key(ee, k->src_hd)) {
         SDL_free(ee);
@@ -1154,12 +1381,9 @@ static int import_thread(void *arg)
         goto out;
     }
     SDL_free(ee);
-    uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
-    uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
-    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
-    SDL_free(mcpx);
-    SDL_free(flash);
+    k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
     rep.no_cert = !k->have_cert;
+    snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
     native_hd_key(g_hdd, k->dst_hd);
     /* the disk */
     if (!disk_open(&disk, hddp)) {
@@ -1208,8 +1432,8 @@ static int import_thread(void *arg)
     char lp[1200];
     snprintf(lp, sizeof(lp), "%sxemu_import.log", cfg_data_dir());
     r->log = fopen(lp, "w");
-    LOG("xemu's settings: %s\nhard disk image: %s (%s)\nBIOS key: %s\n", g_toml, hddp, disk.qcow ? "qcow2" : "raw",
-        k->have_cert ? "found" : "not found");
+    LOG("xemu's settings: %s\nhard disk image: %s (%s)\nBIOS key: %s%s\n", g_toml, hddp, disk.qcow ? "qcow2" : "raw",
+        k->have_cert ? "found" : "not found: ", k->why);
     if (k->have_cert) {
         title_keys(r, k);
     } else {
@@ -1219,6 +1443,9 @@ static int import_thread(void *arg)
     resign(r, p1, k, &rep, false);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
+    if (r->titles_full || r->files_full) {
+        LOG("more than %d titles or %d files: the rest were copied but not re-signed\n", MAX_TITLES, MAX_FILES);
+    }
     rep.ok = true;
     SDL_Log("xemu import: %d files of %d titles, %d signatures replaced, %d without one found, %d titles "
                 "without their game, BIOS key %s", rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key,
@@ -1312,6 +1539,8 @@ static void copy_host_tree(Run *r, const char *from, const char *to, const char 
         utime(dst, &u);
         if (r->nfiles < MAX_FILES) {
             snprintf(r->files[r->nfiles++], sizeof(r->files[0]), "%s", rp);
+        } else {
+            r->files_full = true;
         }
     }
     SDL_free(names);
@@ -1388,13 +1617,9 @@ static int folder_thread(void *arg)
     SDL_free(ee);
     toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
     toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
-    size_t mn = 0, fn = 0;
-    uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
-    uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
-    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
-    SDL_free(mcpx);
-    SDL_free(flash);
+    k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
     rep.no_cert = !k->have_cert;
+    snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
     native_hd_key(g_hdd, k->dst_hd);
     char p1[1200];
     snprintf(p1, sizeof(p1), "%s/Partition1", g_hdd);
@@ -1435,8 +1660,8 @@ static int folder_thread(void *arg)
     char lp[1200];
     snprintf(lp, sizeof(lp), "%ssave_import.log", cfg_data_dir());
     r->log = fopen(lp, "w");
-    LOG("folder: %s\nkeys: xemu's settings %s, BIOS key %s, the console's EEPROM %s\n", g_folder, g_toml,
-        k->have_cert ? "found" : "not found", own_eeprom ? own : eep);
+    LOG("folder: %s\nkeys: xemu's settings %s, the console's EEPROM %s, BIOS key %s%s\n", g_folder, g_toml,
+        own_eeprom ? own : eep, k->have_cert ? "found" : "not found: ", k->why);
     if (k->have_cert) {
         title_keys(r, k);
     } else {
@@ -1446,6 +1671,9 @@ static int folder_thread(void *arg)
     resign(r, p1, k, &rep, false);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
+    if (r->titles_full || r->files_full) {
+        LOG("more than %d titles or %d files: the rest were copied but not re-signed\n", MAX_TITLES, MAX_FILES);
+    }
     rep.ok = true;
 out:
     if (r && r->log) {
@@ -1839,18 +2067,14 @@ static bool xemu_keys(const char *tomlp, const char *hdd, Keys *k)
     toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
     toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
     SDL_free(toml);
-    size_t en = 0, mn = 0, fn = 0;
+    size_t en = 0;
     uint8_t *ee = SDL_LoadFile(eep, &en);
     const bool hd = ee && en >= 0x30 && eeprom_hd_key(ee, k->src_hd);
     SDL_free(ee);
     if (!hd) {
         return false;
     }
-    uint8_t *mcpx = mcpxp[0] ? SDL_LoadFile(mcpxp, &mn) : NULL;
-    uint8_t *flash = flashp[0] ? SDL_LoadFile(flashp, &fn) : NULL;
-    k->have_cert = mcpx && flash && bios_cert_key(mcpx, mn, flash, fn, k->cert);
-    SDL_free(mcpx);
-    SDL_free(flash);
+    k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
     native_hd_key(hdd, k->dst_hd);
     return true;
 }
@@ -1991,8 +2215,9 @@ static XiReport mu_import_do(void)
     r->log = fopen(lp, "w");
     LOG("image: %s (%s, %llu bytes)\n", g_img, disk.qcow ? "qcow2" : "raw", (unsigned long long)disk.size);
     if (xemu_keys(g_toml, g_hdd, k)) {
-        LOG("keys: xemu's settings %s, BIOS key %s\n", g_toml, k->have_cert ? "found" : "not found");
+        LOG("keys: xemu's settings %s, BIOS key %s%s\n", g_toml, k->have_cert ? "found" : "not found: ", k->why);
         rep.no_cert = !k->have_cert;
+        snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
         keys_for(r, k);
         resign(r, root, k, &rep, false);
     } else {
@@ -2001,6 +2226,9 @@ static XiReport mu_import_do(void)
     }
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
+    if (r->titles_full || r->files_full) {
+        LOG("more than %d titles or %d files: the rest were copied but not re-signed\n", MAX_TITLES, MAX_FILES);
+    }
     rep.ok = true;
 out:
     if (r && r->log) {
@@ -2170,6 +2398,7 @@ static XiReport mu_export_do(void)
         }
         titles_of(r);
         rep.no_cert = !k->have_cert;
+        snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
         keys_for(r, k);
         resign(r, tmp, k, &rep, true);
         rep.titles = r->ntitles;

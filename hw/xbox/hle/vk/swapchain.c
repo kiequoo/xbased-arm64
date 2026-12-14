@@ -33,6 +33,7 @@
  * gets a new surface and swapchain, none drops them.
  */
 #include "hw/xbox/hle/base.h"
+#include "hw/xbox/hle/calib.h"
 #include "hw/xbox/hle/hle.h"
 #include "hw/xbox/hle/shader/glsl_compile.h"
 #include "hw/xbox/hle/vk/back_int.h"
@@ -50,6 +51,7 @@
 
 #include "hw/xbox/hle/vk/window.h"
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -59,16 +61,23 @@
 #ifndef _WIN32
 #include <SDL3/SDL_vulkan.h>
 #endif
+#ifdef __linux__
+#include <pthread.h>
+#include <time.h>
+#endif
 
 #define T (g_ps.t)
 #define PS_FRAMES 3             /* the presenter's submits in flight */
 enum { SET_WINDOW, SET_FXAA, SET_EASU, SET_OSD, SET_DOWN, SET_BLOCK, SET_NEAR, SET_RUN, SET_SMOOTH, SET_SMOOTH_V,
-       PS_SETS };  /* a frame's descriptor sets */
+       SET_TILES, SET_TILES2, SET_PICK, PS_SETS };  /* a frame's descriptor sets */
 #define PS_RAMP 1024            /* a frame's share of the ramp buffer (768 used) */
+#define PS_TILE 32              /* the 2D smoothing's tiles, pixels a side: past FXAA's reach (31) */
+#define PS_STR_(x) #x
+#define PS_STR(x) PS_STR_(x)    /* PS_TILE in the shaders: a constant divides each pixel's place far faster */
 
 /* the window's pipelines, then those into images of ours (R8G8B8A8) */
 enum { P_BILINEAR, P_AREA, P_RCAS, P_CRT, P_OSD, P_KDOWN, P_KUP, P_FXAA, P_EASU, P_DOWN, P_SLIN, P_BLOCK, P_NEAR,
-       P_RUN, P_SMOOTH, P_COUNT };
+       P_RUN, P_SMOOTH, P_TILES, P_TILES2, P_PICK, P_FXAA_PICK, P_COUNT };
 
 /* An image of ours a pass draws into and the window's pass samples. */
 typedef struct PsImg {
@@ -117,8 +126,10 @@ static struct {
     VkBuffer ubo;
     VkDeviceMemory ubo_mem;
     uint8_t *ubo_map;
-    VkShaderModule vs, fs[P_COUNT];
+    VkShaderModule vs, vs_tile, fs[P_COUNT];
     VkPipeline pipe[P_COUNT];
+    VkPipeline blk[9];          /* Block's for each render scale (block_pipe()) */
+    uint32_t blk_tried;         /* the scales it was made for, failed too */
     VkFormat pipe_fmt;          /* the window pipelines' */
     PsFrame fr[PS_FRAMES];
     unsigned cur;
@@ -142,12 +153,16 @@ static struct {
     uint64_t serial;            /* frames taken */
     /* FXAA's image (the frame's size), FSR's (the frame's in the window),
      * downsampling's (the console's resolution times it), the 2D
-     * smoothing's console pixels (bk, bn, bp: its passes') and frames (sh
-     * across, sm both ways) */
-    PsImg fx, up, dn, bk, bn, bp, sh, sm;
-    /* the display's gamma ramp */
-    uint8_t ramp[3][256];
+     * smoothing's console pixels (bk, bn, bp: its passes'), frames (sh
+     * across, then Pick's whole picture without FXAA, sm both ways: their
+     * tiles near 2D shapes alone) and tiles (tc, tm: k_fs_tiles') */
+    PsImg fx, up, dn, bk, bn, bp, sh, sm, tc, tm;
+    /* the display's gamma ramp: the game's (base) through the calibration's
+     * curve (cal, the one it was made with; hw/xbox/hle/calib.h) */
+    uint8_t ramp[3][256], base[3][256];
     uint32_t ramp_gen;
+    uint64_t cal;
+    float sat;
     /* the last present went through, of f (have), the ramp and the caller's
      * key (hle_present_unchanged) */
     bool shown;
@@ -200,12 +215,13 @@ static const char k_vs[] =
     "  gl_Position = vec4(p, 0.0, 1.0);\n"
     "}\n";
 /* every fragment shader's start: its inputs and the gamma ramp (768 bytes,
- * a channel's 256 after another's, as gamma.c's) */
+ * a channel's 256 after another's, as gamma.c's; then k.x, the
+ * calibration's saturation) */
 static const char k_fs_head[] =
     "#version 450\n"
     "layout(push_constant) uniform P { vec4 rect; vec4 extra; } pc;\n"
     "layout(set = 0, binding = 0) uniform sampler2D u_tex;\n"
-    "layout(set = 0, binding = 1, std140) uniform G { uvec4 w[48]; } g;\n"
+    "layout(set = 0, binding = 1, std140) uniform G { uvec4 w[48]; vec4 k; } g;\n"
     "layout(location = 0) in vec2 v_uv;\n"
     "layout(location = 0) out vec4 o;\n"
     "uint lut(uint i) {\n"
@@ -214,7 +230,12 @@ static const char k_fs_head[] =
     "}\n"
     "vec4 ramp(vec3 c) {\n"
     "  uvec3 v = uvec3(clamp(c, 0.0, 1.0) * 255.0 + 0.5);\n"
-    "  return vec4(float(lut(v.r)), float(lut(256u + v.g)), float(lut(512u + v.b)), 255.0) / 255.0;\n"
+    "  vec3 r = vec3(float(lut(v.r)), float(lut(256u + v.g)), float(lut(512u + v.b))) / 255.0;\n"
+    "  if (g.k.x != 1.0) {\n"            /* the calibration's saturation (hw/xbox/hle/calib.h) */
+    "    float l = dot(r, vec3(0.2126, 0.7152, 0.0722));\n"
+    "    r = clamp(vec3(l) + (r - vec3(l)) * g.k.x, 0.0, 1.0);\n"
+    "  }\n"
+    "  return vec4(r, 1.0);\n"
     "}\n";
 static const char k_fs_bilinear[] =
     "void main() {\n"
@@ -289,13 +310,18 @@ static const char k_fs_slin[] =
  * the edge, j at least 1.5 g and 3/255 a pixel); b, a a 2D draw's edge for
  * sure: j over 2 g + 8/255 at every pixel and the same step all along
  * (each within a quarter of their mean and 2/255; a 3D picture's texels
- * and edges that happen to lie on the grid change along it). */
+ * and edges that happen to lie on the grid change along it).
+ * Its pipelines for each scale have the block's size as a constant (BN,
+ * block_pipe()): with it read at run time its loops ran one fetch after
+ * another (0.8 to 1 ms a frame at 6x on a Radeon 890M, 0.6 with it a
+ * constant, #715); the general one (BN 0) reads extra.x. */
 #define K_FS_STEP \
     "int idot(ivec2 a, ivec2 b) { return a.x * b.x + a.y * b.y; }\n" \
     "float sa(vec3 v) { return abs(v.r) + abs(v.g) + abs(v.b); }\n" \
     "vec3 px(ivec2 q) { return texelFetch(u_tex, clamp(q, ivec2(0), textureSize(u_tex, 0) - 1), 0).rgb; }\n"
 static const char k_fs_block[] =
     K_FS_STEP
+    "layout(constant_id = 0) const int BN = 0;\n"
     "vec2 edge(ivec2 b, int n, ivec2 e) {\n"
     "  ivec2 s = ivec2(1) - e, q0 = b * n + e * n;\n"
     "  if (idot(q0, e) + 1 >= idot(textureSize(u_tex, 0), e)) return vec2(0.0);\n"
@@ -319,7 +345,7 @@ static const char k_fs_block[] =
     "  return vec2(sj >= 1.5 * sg && sj >= float(n) * 3.0 / 255.0 ? 1.0 : 0.0, sure ? 1.0 : 0.0);\n"
     "}\n"
     "void main() {\n"
-    "  int n = int(pc.extra.x + 0.5);\n"
+    "  int n = BN > 0 ? BN : int(pc.extra.x + 0.5);\n"
     "  ivec2 b = ivec2(gl_FragCoord.xy);\n"
     "  vec2 r = edge(b, n, ivec2(1, 0)), d = edge(b, n, ivec2(0, 1));\n"
     "  o = vec4(r.x, d.x, r.y, d.y);\n"
@@ -345,9 +371,11 @@ static const char k_fs_near[] =
     "}\n";
 /* Run: the shape's place goes on along its straight edges (a bar's sides,
  * past 4 console pixels from its corners, a gradient's steps not all at
- * every pixel): an edge whose step stands out followed along its line, up
- * to 64 console pixels each way while it goes on, to a console pixel in
- * the place on either side of it. Out: r, g as Block's, b in the place. */
+ * every pixel): an edge whose step stands out followed along its line,
+ * each way as far as it goes on, to a console pixel in the place on either
+ * side of it (no fixed reach: Halo's menu lines, ~190 console pixels with
+ * their corners at the ends, kept their middles square at 64). Out: r, g
+ * as Block's, b in the place. */
 static const char k_fs_run[] =
     "int bits(ivec2 q) { vec4 k = texelFetch(u_tex, q, 0); return (k.r > 0.5 ? 2 : 0) + (k.g > 0.5 ? 1 : 0); }\n"
     "bool in2d(ivec2 q) { return texelFetch(u_tex, q, 0).b > 0.5; }\n"
@@ -360,7 +388,7 @@ static const char k_fs_run[] =
     "    ivec2 across = m == 0 ? ivec2(1, 0) : ivec2(0, 1), along = ivec2(1) - across;\n"
     "    if ((bits(b) & bit) == 0) continue;\n"
     "    for (int s = -1; s <= 1 && !p; s += 2) {\n"
-    "      for (int i = 0; i <= 64; i++) {\n"
+    "      for (int i = 0; i <= top.x * along.x + top.y * along.y; i++) {\n"
     "        ivec2 q = b + along * (s * i);\n"
     "        if (any(lessThan(q, ivec2(0))) || any(greaterThan(q, top)) || (bits(q) & bit) == 0) break;\n"
     "        if (in2d(q) || in2d(min(q + across, top))) {\n"
@@ -398,6 +426,78 @@ static const char k_fs_smooth[] =
     "  ivec2 q = p * (ivec2(1) - e) + e * ((idot(lb, e) + 1) * n);\n"
     "  vec3 a2 = px(q - 2 * e), a1 = px(q - e), b1 = px(q), b2 = px(q + e);\n"
     "  o = vec4(c + ((b1 - a1) - 0.5 * ((a1 - a2) + (b2 - b1))) * d, 1.0);\n"
+    "}\n";
+/* The 2D smoothing by tiles (PS_TILE pixels a side). Over a 3D picture
+ * Smooth changes the few pixels about a 2D shape's edges and copies all
+ * the others, and its two passes over the whole frame (at 6x, 4320x2880
+ * written twice, then read by FXAA) took a frame over 16.7 ms on smaller
+ * GPUs (#715). Smooth now draws the tiles within two of one it may change a
+ * pixel in, FXAA reads them in the tiles within one of those and the frame
+ * itself elsewhere, the same pixels as far as it reads (31 pixels), and
+ * without FXAA a pass picks them so.
+ * Tiles: a tile (extra.y pixels a side) in which Smooth may change a pixel:
+ * one of its console pixels (extra.x the scale), or the one before it
+ * across or down, has a step Smooth spreads (Run's image). */
+static const char k_fs_tiles[] =
+    "void main() {\n"
+    "  int n = int(pc.extra.x + 0.5), ts = int(pc.extra.y + 0.5);\n"
+    "  ivec2 t = ivec2(gl_FragCoord.xy), top = textureSize(u_tex, 0) - 1;\n"
+    "  ivec2 c0 = max(t * ts / n - 1, ivec2(0)), c1 = min(((t + 1) * ts - 1) / n, top);\n"
+    "  bool m = false;\n"
+    "  for (int y = c0.y; y <= c1.y && !m; y++) {\n"
+    "    for (int x = c0.x; x <= c1.x && !m; x++) {\n"
+    "      ivec2 c = ivec2(x, y);\n"
+    "      vec4 k = texelFetch(u_tex, c, 0);\n"
+    "      m = (k.r >= 0.5 && max(k.b, texelFetch(u_tex, min(c + ivec2(1, 0), top), 0).b) >= 0.5) ||\n"
+    "          (k.g >= 0.5 && max(k.b, texelFetch(u_tex, min(c + ivec2(0, 1), top), 0).b) >= 0.5);\n"
+    "    }\n"
+    "  }\n"
+    "  o = vec4(m ? 1.0 : 0.0, 0.0, 0.0, 1.0);\n"
+    "}\n";
+/* Tiles2: r a tile within one of Tiles' (FXAA reads Smooth's picture
+ * there), g within two (Smooth draws them). */
+static const char k_fs_tiles2[] =
+    "void main() {\n"
+    "  ivec2 t = ivec2(gl_FragCoord.xy), top = textureSize(u_tex, 0) - 1;\n"
+    "  float r1 = 0.0, r2 = 0.0;\n"
+    "  for (int y = -2; y <= 2; y++) {\n"
+    "    for (int x = -2; x <= 2; x++) {\n"
+    "      if (texelFetch(u_tex, clamp(t + ivec2(x, y), ivec2(0), top), 0).r > 0.5) {\n"
+    "        r2 = 1.0;\n"
+    "        if (abs(x) <= 1 && abs(y) <= 1) r1 = 1.0;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  o = vec4(r1, r2, 0.0, 1.0);\n"
+    "}\n";
+/* Pick: Smooth's picture (binding 2) in the tiles within one of a changed
+ * one (binding 3's r, PS_TILE the tile's size), the frame elsewhere. */
+static const char k_fs_pick[] =
+    "layout(set = 0, binding = 2) uniform sampler2D u_sm;\n"
+    "layout(set = 0, binding = 3) uniform sampler2D u_tm;\n"
+    "void main() {\n"
+    "  ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "  bool sm = texelFetch(u_tm, p / " PS_STR(PS_TILE) ", 0).r > 0.5;\n"
+    "  o = vec4((sm ? texelFetch(u_sm, p, 0) : texelFetch(u_tex, p, 0)).rgb, 1.0);\n"
+    "}\n";
+/* Smooth's vertex shader: instance i the tile (i % columns, i / columns) of
+ * the tile image (binding 3), drawn where its channel rect.z (0 r, 1 g) is
+ * set and out of sight elsewhere. rect.xy: the image's size, rect.w: the
+ * tile's. */
+static const char k_vs_tile[] =
+    "#version 450\n"
+    "layout(push_constant) uniform P { vec4 rect; vec4 extra; } pc;\n"
+    "layout(set = 0, binding = 3) uniform sampler2D u_tm;\n"
+    "layout(location = 0) out vec2 v_uv;\n"
+    "void main() {\n"
+    "  int cols = textureSize(u_tm, 0).x;\n"
+    "  ivec2 t = ivec2(gl_InstanceIndex % cols, gl_InstanceIndex / cols);\n"
+    "  vec4 m = texelFetch(u_tm, t, 0);\n"
+    "  vec2 c = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);\n"
+    "  vec2 q = min((vec2(t) + c) * pc.rect.w, pc.rect.xy) / pc.rect.xy;\n"
+    "  v_uv = q;\n"
+    "  bool on = (pc.rect.z < 0.5 ? m.r : m.g) > 0.5;\n"
+    "  gl_Position = on ? vec4(q * 2.0 - 1.0, 0.0, 1.0) : vec4(-2.0, -2.0, 0.0, 1.0);\n"
     "}\n";
 /* A CRT's look (hle_present_set_crt): the frame's lines as scanlines (a
  * gaussian beam across each source line, wider where brighter), a phosphor
@@ -455,8 +555,9 @@ static const char k_fs_crt[] =
     "  float vig = kind == 1 ? 1.0 : clamp(pow(16.0 * uv.x * uv.y * (1.0 - uv.x) * (1.0 - uv.y), 0.18), 0.0, 1.0);\n"
     "  o = ramp(col * vig);\n"
     "}\n";
-/* The frame rate in a corner (hle_present_set_osd): four seven-segment
- * digits, green on dark, drawn by the shader alone. extra.x: the number.
+/* The frame rate in a corner (hle_present_set_osd): seven-segment digits,
+ * green on dark, drawn by the shader alone. extra.x: the number; extra.z:
+ * its digits (the quad that wide, #690: two for 60, three for 120).
  * extra.y 1: fast forward's sign instead (hle_present_set_ff), two
  * triangles pointing right. */
 static const char k_fs_osd[] =
@@ -481,12 +582,13 @@ static const char k_fs_osd[] =
     "  }\n"
     "  const int SEG[10] = int[10](0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F);\n"
     "  int n = int(pc.extra.x + 0.5);\n"
-    "  int cell = int(v_uv.x * 4.0);\n"
+    "  int cells = clamp(int(pc.extra.z + 0.5), 1, 4);\n"
+    "  int cell = min(int(v_uv.x * float(cells)), cells - 1);\n"
     "  int pw = 1;\n"
-    "  for (int i = 0; i < 3 - cell; i++) pw *= 10;\n"
+    "  for (int i = 0; i < cells - 1 - cell; i++) pw *= 10;\n"
     "  int digit = (n / pw) % 10;\n"
-    "  bool lead = n < pw && cell < 3;\n"
-    "  float on = lead ? 0.0 : seg(vec2(fract(v_uv.x * 4.0), v_uv.y), SEG[digit]);\n"
+    "  bool lead = n < pw && cell < cells - 1;\n"
+    "  float on = lead ? 0.0 : seg(vec2(fract(v_uv.x * float(cells)), v_uv.y), SEG[digit]);\n"
     "  o = mix(vec4(0.02, 0.07, 0.01, 1.0), vec4(0.55, 0.95, 0.16, 1.0), on);\n"
     "}\n";
 /* The overlay's blur of the picture (HLE_OV_SCENE_BLUR): the dual filter
@@ -537,72 +639,91 @@ static const char k_fs_ov[] =
     "}\n";
 /* FXAA 3.11 Quality as PCSX2 tunes it (edges only: no subpixel blur), into
  * a frame-sized image: no ramp yet. */
+#define K_FS_FXAA_HEAD \
+    "const float EDGE_THRESHOLD = 0.063, EDGE_THRESHOLD_MIN = 0.0, SUBPIX = 0.0;\n" \
+    "const float STEP[12] = float[12](1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0, 8.0);\n" \
+    "float luma(vec3 c) { return dot(c, vec3(0.2126729, 0.7151522, 0.0721750)); }\n" \
+    "#define LUMA_AT(p) luma(textureLod(FXT, p, 0.0).rgb)\n" \
+    "#define LUMA_OFF(x, y) luma(textureLodOffset(FXT, posM, 0.0, ivec2(x, y)).rgb)\n"
+/* main's body, over the picture FXT */
+#define K_FS_FXAA_BODY \
+    "  vec2 rcp = 1.0 / vec2(textureSize(FXT, 0));\n" \
+    "  vec2 posM = v_uv;\n" \
+    "  vec3 rgbM = textureLod(FXT, posM, 0.0).rgb;\n" \
+    "  float lumaM = luma(rgbM);\n" \
+    "  float lumaS = LUMA_OFF(0, 1), lumaE = LUMA_OFF(1, 0), lumaN = LUMA_OFF(0, -1), lumaW = LUMA_OFF(-1, 0);\n" \
+    "  float rangeMax = max(max(lumaN, lumaW), max(lumaE, max(lumaS, lumaM)));\n" \
+    "  float rangeMin = min(min(lumaN, lumaW), min(lumaE, min(lumaS, lumaM)));\n" \
+    "  float range = rangeMax - rangeMin;\n" \
+    "  if (range < max(EDGE_THRESHOLD_MIN, rangeMax * EDGE_THRESHOLD)) {\n" \
+    "    o = vec4(rgbM, 1.0);\n" \
+    "    return;\n" \
+    "  }\n" \
+    "  float lumaNW = LUMA_OFF(-1, -1), lumaSE = LUMA_OFF(1, 1), lumaNE = LUMA_OFF(1, -1), lumaSW = LUMA_OFF(-1, 1);\n" \
+    "  float lumaNS = lumaN + lumaS, lumaWE = lumaW + lumaE;\n" \
+    "  float edgeHorz = abs(-2.0 * lumaW + lumaNW + lumaSW) + 2.0 * abs(-2.0 * lumaM + lumaNS) +\n" \
+    "                   abs(-2.0 * lumaE + lumaNE + lumaSE);\n" \
+    "  float edgeVert = abs(-2.0 * lumaS + lumaSW + lumaSE) + 2.0 * abs(-2.0 * lumaM + lumaWE) +\n" \
+    "                   abs(-2.0 * lumaN + lumaNW + lumaNE);\n" \
+    "  bool horzSpan = edgeHorz >= edgeVert;\n" \
+    "  float subpixA = 2.0 * (lumaNS + lumaWE) + (lumaNW + lumaSW + lumaNE + lumaSE);\n" \
+    "  float lengthSign = horzSpan ? rcp.y : rcp.x;\n" \
+    "  if (!horzSpan) {\n" \
+    "    lumaN = lumaW;\n" \
+    "    lumaS = lumaE;\n" \
+    "  }\n" \
+    "  float subpixB = subpixA * (1.0 / 12.0) - lumaM;\n" \
+    "  float gradientN = lumaN - lumaM, gradientS = lumaS - lumaM;\n" \
+    "  float lumaNN = lumaN + lumaM, lumaSS = lumaS + lumaM;\n" \
+    "  bool pairN = abs(gradientN) >= abs(gradientS);\n" \
+    "  float gradient = max(abs(gradientN), abs(gradientS));\n" \
+    "  if (pairN) lengthSign = -lengthSign;\n" \
+    "  float subpixC = clamp(abs(subpixB) / range, 0.0, 1.0);\n" \
+    "  vec2 offNP = horzSpan ? vec2(rcp.x, 0.0) : vec2(0.0, rcp.y);\n" \
+    "  vec2 posB = posM;\n" \
+    "  if (horzSpan) posB.y += lengthSign * 0.5; else posB.x += lengthSign * 0.5;\n" \
+    "  vec2 posN = posB - offNP, posP = posB + offNP;\n" \
+    "  float subpixF = (-2.0 * subpixC + 3.0) * subpixC * subpixC;\n" \
+    "  if (!pairN) lumaNN = lumaSS;\n" \
+    "  float gradientScaled = gradient * 0.25;\n" \
+    "  bool lumaMLTZero = lumaM - lumaNN * 0.5 < 0.0;\n" \
+    "  float lumaEndN = LUMA_AT(posN) - lumaNN * 0.5, lumaEndP = LUMA_AT(posP) - lumaNN * 0.5;\n" \
+    "  bool doneN = abs(lumaEndN) >= gradientScaled, doneP = abs(lumaEndP) >= gradientScaled;\n" \
+    "  if (!doneN) posN -= offNP * STEP[0];\n" \
+    "  if (!doneP) posP += offNP * STEP[0];\n" \
+    "  for (int i = 1; i < 12 && !(doneN && doneP); i++) {\n" \
+    "    if (!doneN) lumaEndN = LUMA_AT(posN) - lumaNN * 0.5;\n" \
+    "    if (!doneP) lumaEndP = LUMA_AT(posP) - lumaNN * 0.5;\n" \
+    "    doneN = abs(lumaEndN) >= gradientScaled;\n" \
+    "    doneP = abs(lumaEndP) >= gradientScaled;\n" \
+    "    if (!doneN) posN -= offNP * STEP[i];\n" \
+    "    if (!doneP) posP += offNP * STEP[i];\n" \
+    "  }\n" \
+    "  float dstN = horzSpan ? posM.x - posN.x : posM.y - posN.y;\n" \
+    "  float dstP = horzSpan ? posP.x - posM.x : posP.y - posM.y;\n" \
+    "  bool goodSpan = dstN < dstP ? (lumaEndN < 0.0) != lumaMLTZero : (lumaEndP < 0.0) != lumaMLTZero;\n" \
+    "  float pixelOffset = goodSpan ? 0.5 - min(dstN, dstP) / (dstN + dstP) : 0.0;\n" \
+    "  float offset = max(pixelOffset, subpixF * subpixF * SUBPIX);\n" \
+    "  if (horzSpan) posM.y += offset * lengthSign; else posM.x += offset * lengthSign;\n" \
+    "  o = vec4(textureLod(FXT, posM, 0.0).rgb, 1.0);\n"
 static const char k_fs_fxaa[] =
-    "const float EDGE_THRESHOLD = 0.063, EDGE_THRESHOLD_MIN = 0.0, SUBPIX = 0.0;\n"
-    "const float STEP[12] = float[12](1.5, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0, 8.0);\n"
-    "float luma(vec3 c) { return dot(c, vec3(0.2126729, 0.7151522, 0.0721750)); }\n"
-    "float luma_at(vec2 p) { return luma(textureLod(u_tex, p, 0.0).rgb); }\n"
-    "#define LUMA_OFF(x, y) luma(textureLodOffset(u_tex, posM, 0.0, ivec2(x, y)).rgb)\n"
+    K_FS_FXAA_HEAD
+    "#define FXT u_tex\n"
+    "void main() {\n" K_FS_FXAA_BODY "}\n";
+/* FXAA over the 2D smoothing's picture (k_fs_tiles'): Smooth's tiles
+ * (binding 2) in the tiles within one of a changed one (binding 3's r,
+ * PS_TILE the tile's size), the frame elsewhere. */
+static const char k_fs_fxaa_pick[] =
+    "layout(set = 0, binding = 2) uniform sampler2D u_sm;\n"
+    "layout(set = 0, binding = 3) uniform sampler2D u_tm;\n"
+    K_FS_FXAA_HEAD
+    "#define FXT u_sm\n"
+    "void fxaa_sm() {\n" K_FS_FXAA_BODY "}\n"
+    "#undef FXT\n"
+    "#define FXT u_tex\n"
+    "void fxaa_frame() {\n" K_FS_FXAA_BODY "}\n"
     "void main() {\n"
-    "  vec2 rcp = 1.0 / vec2(textureSize(u_tex, 0));\n"
-    "  vec2 posM = v_uv;\n"
-    "  vec3 rgbM = textureLod(u_tex, posM, 0.0).rgb;\n"
-    "  float lumaM = luma(rgbM);\n"
-    "  float lumaS = LUMA_OFF(0, 1), lumaE = LUMA_OFF(1, 0), lumaN = LUMA_OFF(0, -1), lumaW = LUMA_OFF(-1, 0);\n"
-    "  float rangeMax = max(max(lumaN, lumaW), max(lumaE, max(lumaS, lumaM)));\n"
-    "  float rangeMin = min(min(lumaN, lumaW), min(lumaE, min(lumaS, lumaM)));\n"
-    "  float range = rangeMax - rangeMin;\n"
-    "  if (range < max(EDGE_THRESHOLD_MIN, rangeMax * EDGE_THRESHOLD)) {\n"
-    "    o = vec4(rgbM, 1.0);\n"
-    "    return;\n"
-    "  }\n"
-    "  float lumaNW = LUMA_OFF(-1, -1), lumaSE = LUMA_OFF(1, 1), lumaNE = LUMA_OFF(1, -1), lumaSW = LUMA_OFF(-1, 1);\n"
-    "  float lumaNS = lumaN + lumaS, lumaWE = lumaW + lumaE;\n"
-    "  float edgeHorz = abs(-2.0 * lumaW + lumaNW + lumaSW) + 2.0 * abs(-2.0 * lumaM + lumaNS) +\n"
-    "                   abs(-2.0 * lumaE + lumaNE + lumaSE);\n"
-    "  float edgeVert = abs(-2.0 * lumaS + lumaSW + lumaSE) + 2.0 * abs(-2.0 * lumaM + lumaWE) +\n"
-    "                   abs(-2.0 * lumaN + lumaNW + lumaNE);\n"
-    "  bool horzSpan = edgeHorz >= edgeVert;\n"
-    "  float subpixA = 2.0 * (lumaNS + lumaWE) + (lumaNW + lumaSW + lumaNE + lumaSE);\n"
-    "  float lengthSign = horzSpan ? rcp.y : rcp.x;\n"
-    "  if (!horzSpan) {\n"
-    "    lumaN = lumaW;\n"
-    "    lumaS = lumaE;\n"
-    "  }\n"
-    "  float subpixB = subpixA * (1.0 / 12.0) - lumaM;\n"
-    "  float gradientN = lumaN - lumaM, gradientS = lumaS - lumaM;\n"
-    "  float lumaNN = lumaN + lumaM, lumaSS = lumaS + lumaM;\n"
-    "  bool pairN = abs(gradientN) >= abs(gradientS);\n"
-    "  float gradient = max(abs(gradientN), abs(gradientS));\n"
-    "  if (pairN) lengthSign = -lengthSign;\n"
-    "  float subpixC = clamp(abs(subpixB) / range, 0.0, 1.0);\n"
-    "  vec2 offNP = horzSpan ? vec2(rcp.x, 0.0) : vec2(0.0, rcp.y);\n"
-    "  vec2 posB = posM;\n"
-    "  if (horzSpan) posB.y += lengthSign * 0.5; else posB.x += lengthSign * 0.5;\n"
-    "  vec2 posN = posB - offNP, posP = posB + offNP;\n"
-    "  float subpixF = (-2.0 * subpixC + 3.0) * subpixC * subpixC;\n"
-    "  if (!pairN) lumaNN = lumaSS;\n"
-    "  float gradientScaled = gradient * 0.25;\n"
-    "  bool lumaMLTZero = lumaM - lumaNN * 0.5 < 0.0;\n"
-    "  float lumaEndN = luma_at(posN) - lumaNN * 0.5, lumaEndP = luma_at(posP) - lumaNN * 0.5;\n"
-    "  bool doneN = abs(lumaEndN) >= gradientScaled, doneP = abs(lumaEndP) >= gradientScaled;\n"
-    "  if (!doneN) posN -= offNP * STEP[0];\n"
-    "  if (!doneP) posP += offNP * STEP[0];\n"
-    "  for (int i = 1; i < 12 && !(doneN && doneP); i++) {\n"
-    "    if (!doneN) lumaEndN = luma_at(posN) - lumaNN * 0.5;\n"
-    "    if (!doneP) lumaEndP = luma_at(posP) - lumaNN * 0.5;\n"
-    "    doneN = abs(lumaEndN) >= gradientScaled;\n"
-    "    doneP = abs(lumaEndP) >= gradientScaled;\n"
-    "    if (!doneN) posN -= offNP * STEP[i];\n"
-    "    if (!doneP) posP += offNP * STEP[i];\n"
-    "  }\n"
-    "  float dstN = horzSpan ? posM.x - posN.x : posM.y - posN.y;\n"
-    "  float dstP = horzSpan ? posP.x - posM.x : posP.y - posM.y;\n"
-    "  bool goodSpan = dstN < dstP ? (lumaEndN < 0.0) != lumaMLTZero : (lumaEndP < 0.0) != lumaMLTZero;\n"
-    "  float pixelOffset = goodSpan ? 0.5 - min(dstN, dstP) / (dstN + dstP) : 0.0;\n"
-    "  float offset = max(pixelOffset, subpixF * subpixF * SUBPIX);\n"
-    "  if (horzSpan) posM.y += offset * lengthSign; else posM.x += offset * lengthSign;\n"
-    "  o = vec4(textureLod(u_tex, posM, 0.0).rgb, 1.0);\n"
+    "  if (texelFetch(u_tm, ivec2(gl_FragCoord.xy) / " PS_STR(PS_TILE) ", 0).r > 0.5) fxaa_sm(); else fxaa_frame();\n"
     "}\n";
 /* AMD FidelityFX Super Resolution 1 (ffx_fsr1.h, its 32-bit FsrEasuF and
  * FsrRcasF), MIT: licenses/amd-fsr1.license.txt. EASU draws into an image
@@ -729,16 +850,17 @@ static VkShaderModule module(HleShaderStage stage, const char *head, const char 
     return m;
 }
 
-static VkPipeline pipeline(VkShaderModule fs, VkFormat fmt)
+/* si: the fragment shader's constants (NULL: their defaults) */
+static VkPipeline pipeline_si(VkShaderModule vs, VkShaderModule fs, VkFormat fmt, const VkSpecializationInfo *si)
 {
-    if (!g_ps.vs || !fs) {
+    if (!vs || !fs) {
         return VK_NULL_HANDLE;
     }
     VkPipelineShaderStageCreateInfo st[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-          .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = g_ps.vs, .pName = "main" },
+          .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main" } };
+          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main", .pSpecializationInfo = si } };
     VkPipelineVertexInputStateCreateInfo vi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo ia = {
@@ -782,6 +904,34 @@ static VkPipeline pipeline(VkShaderModule fs, VkFormat fmt)
     return p;
 }
 
+static VkPipeline pipeline_vs(VkShaderModule vs, VkShaderModule fs, VkFormat fmt)
+{
+    return pipeline_si(vs, fs, fmt, NULL);
+}
+
+static VkPipeline pipeline(VkShaderModule fs, VkFormat fmt)
+{
+    return pipeline_vs(g_ps.vs, fs, fmt);
+}
+
+/* Block's pipeline for a block of n pixels a side (the render scale), n a
+ * constant in it, made the first time that scale smooths (the general one
+ * if it can't be) */
+static VkPipeline block_pipe(uint32_t n)
+{
+    if (n >= ARRAY_SIZE(g_ps.blk)) {
+        return g_ps.pipe[P_BLOCK];
+    }
+    if (!g_ps.blk[n] && !(g_ps.blk_tried & 1u << n)) {
+        const int32_t bn = (int32_t)n;
+        const VkSpecializationMapEntry me = { 0, 0, sizeof(bn) };
+        const VkSpecializationInfo si = { 1, &me, sizeof(bn), &bn };
+        g_ps.blk_tried |= 1u << n;
+        g_ps.blk[n] = pipeline_si(g_ps.vs, g_ps.fs[P_BLOCK], VK_FORMAT_R8G8B8A8_UNORM, &si);
+    }
+    return g_ps.blk[n] ? g_ps.blk[n] : g_ps.pipe[P_BLOCK];
+}
+
 /* ---- setup ---- */
 
 static bool init(void)
@@ -797,14 +947,17 @@ static bool init(void)
         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f };
-    /* binding 2: a second image, the 2D smoothing's (only its set writes it,
-     * only its shader reads it) */
-    VkDescriptorSetLayoutBinding b[3] = {
+    /* bindings 2 and 3: a second and third image, the 2D smoothing's (only
+     * its sets write them, only its shaders read them, 3 its tiles' vertex
+     * shader too) */
+    VkDescriptorSetLayoutBinding b[4] = {
         { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
         { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
-        { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL } };
+        { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+        { 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+          NULL } };
     VkDescriptorSetLayoutCreateInfo dci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = b };
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = b };
     if (T.vkCreateSemaphore(g_hvk.dev, &tsi, NULL, &g_ps.tl) != VK_SUCCESS ||
         T.vkCreateSampler(g_hvk.dev, &sci, NULL, &g_ps.smp) != VK_SUCCESS ||
         T.vkCreateSampler(g_hvk.dev, &(VkSamplerCreateInfo){ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -822,7 +975,7 @@ static bool init(void)
     VkPipelineLayoutCreateInfo lci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
         .pSetLayouts = &g_ps.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr };
-    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * PS_FRAMES * PS_SETS },
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * PS_FRAMES * PS_SETS },
                                    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, PS_FRAMES * PS_SETS } };
     VkDescriptorPoolCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = PS_FRAMES * PS_SETS,
@@ -847,7 +1000,10 @@ static bool init(void)
     }
     for (unsigned i = 0; i < 256; i++) {
         g_ps.ramp[0][i] = g_ps.ramp[1][i] = g_ps.ramp[2][i] = (uint8_t)i;
+        g_ps.base[0][i] = g_ps.base[1][i] = g_ps.base[2][i] = (uint8_t)i;
     }
+    g_ps.cal = 0;
+    g_ps.sat = 1.0f;
     for (unsigned i = 0; i < PS_FRAMES; i++) {
         PsFrame *f = &g_ps.fr[i];
         VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -875,9 +1031,11 @@ static bool init(void)
         f->ramp_stale = true;
     }
     g_ps.vs = module(HLE_SHADER_VERTEX, k_vs, "");
+    g_ps.vs_tile = module(HLE_SHADER_VERTEX, k_vs_tile, "");
     static const char *const body[P_COUNT] = { k_fs_bilinear, k_fs_area, k_fs_rcas, k_fs_crt, k_fs_osd,
                                                k_fs_kdown, k_fs_kup, k_fs_fxaa, k_fs_easu, k_fs_down,
-                                               k_fs_slin, k_fs_block, k_fs_near, k_fs_run, k_fs_smooth };
+                                               k_fs_slin, k_fs_block, k_fs_near, k_fs_run, k_fs_smooth,
+                                               k_fs_tiles, k_fs_tiles2, k_fs_pick, k_fs_fxaa_pick };
     for (unsigned i = 0; i < P_COUNT; i++) {
         g_ps.fs[i] = module(HLE_SHADER_FRAGMENT, k_fs_head, body[i]);
     }
@@ -888,12 +1046,17 @@ static bool init(void)
     g_ps.pipe[P_BLOCK] = pipeline(g_ps.fs[P_BLOCK], VK_FORMAT_R8G8B8A8_UNORM);
     g_ps.pipe[P_NEAR] = pipeline(g_ps.fs[P_NEAR], VK_FORMAT_R8G8B8A8_UNORM);
     g_ps.pipe[P_RUN] = pipeline(g_ps.fs[P_RUN], VK_FORMAT_R8G8B8A8_UNORM);
-    g_ps.pipe[P_SMOOTH] = pipeline(g_ps.fs[P_SMOOTH], VK_FORMAT_R8G8B8A8_UNORM);
+    g_ps.pipe[P_SMOOTH] = pipeline_vs(g_ps.vs_tile, g_ps.fs[P_SMOOTH], VK_FORMAT_R8G8B8A8_UNORM);
+    g_ps.pipe[P_TILES] = pipeline(g_ps.fs[P_TILES], VK_FORMAT_R8G8B8A8_UNORM);
+    g_ps.pipe[P_TILES2] = pipeline(g_ps.fs[P_TILES2], VK_FORMAT_R8G8B8A8_UNORM);
+    g_ps.pipe[P_PICK] = pipeline(g_ps.fs[P_PICK], VK_FORMAT_R8G8B8A8_UNORM);
+    g_ps.pipe[P_FXAA_PICK] = pipeline(g_ps.fs[P_FXAA_PICK], VK_FORMAT_R8G8B8A8_UNORM);
     hle_log("xbased-hle-back", "present: ready (shaders: bilinear %d, averaging %d, FSR %d, FXAA %d, 2D smoothing %d)",
             g_ps.fs[P_BILINEAR] != VK_NULL_HANDLE, g_ps.fs[P_AREA] != VK_NULL_HANDLE,
             g_ps.fs[P_RCAS] != VK_NULL_HANDLE && g_ps.pipe[P_EASU] != VK_NULL_HANDLE,
             g_ps.pipe[P_FXAA] != VK_NULL_HANDLE,
-            g_ps.pipe[P_BLOCK] && g_ps.pipe[P_NEAR] && g_ps.pipe[P_RUN] && g_ps.pipe[P_SMOOTH]);
+            g_ps.pipe[P_BLOCK] && g_ps.pipe[P_NEAR] && g_ps.pipe[P_RUN] && g_ps.pipe[P_SMOOTH] &&
+                g_ps.pipe[P_TILES] && g_ps.pipe[P_TILES2] && g_ps.pipe[P_PICK]);
     return g_ps.fs[P_BILINEAR] != VK_NULL_HANDLE;
 }
 
@@ -914,6 +1077,126 @@ static void idle(void)
     hle_vk_queue_unlock();
     hle_vk_check(r, "vkQueueWaitIdle (present)");
 }
+
+#ifdef __linux__
+/* Linux: the display's vsyncs, as the presents' completions have them. The
+ * vblank kept to none there and ran on the console's clock (59.94 Hz) beside
+ * the display's (60 Hz on most): every 17 s a frame was shown twice, and as
+ * the two clocks passed each other the frames' presents fell around the
+ * vsync for seconds at a time, shown for one refresh or two in turn (Tony
+ * Hawk's Pro Skater 3 juddering now and then at 60 fps, #645). Windows has
+ * the compositor's (app/vsync.c), the Xbox its display output's. With V-Sync
+ * on, each present goes on screen at a vsync: a thread waits for the newest
+ * (VK_KHR_present_wait) and hands the instant it went on to the vblank
+ * (hle_host_display_vsync), which keeps to them when a frame is a whole
+ * number of their refreshes (native/dev/nv2a.c). On a 60 Hz FIFO display
+ * simulated beside the presents, running free left 4 refreshes a minute
+ * with no new frame and spells of a frame behind (Pro Skater 3 at 60 fps);
+ * kept to them, none at 60 fps and none at 30 (Warrior Within, each frame
+ * two refreshes). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool started;
+    VkSwapchainKHR sc;          /* the swapchain whose presents are waited for (none: no waits) */
+    uint64_t id, done;          /* its newest present's id; the newest waited for */
+    VkSwapchainKHR busy;        /* the one a wait is on now */
+    uint64_t next;              /* the next present's id (any swapchain's: they only grow) */
+} g_pw = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+
+#define PW_WAIT_NS 50000000ull  /* a wait's longest: a swapchain made again waits that long at most */
+
+static void *pw_thread(void *arg)
+{
+    (void)arg;
+    unsigned fed = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_pw.mu);
+        while (!g_pw.sc || g_pw.done >= g_pw.id) {
+            pthread_cond_wait(&g_pw.cv, &g_pw.mu);
+        }
+        const VkSwapchainKHR sc = g_pw.sc;
+        const uint64_t id = g_pw.id;    /* the newest: one vsync's instant a wait */
+        g_pw.busy = sc;
+        pthread_mutex_unlock(&g_pw.mu);
+        const VkResult r = T.vkWaitForPresentKHR(g_hvk.dev, sc, id, PW_WAIT_NS);
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        pthread_mutex_lock(&g_pw.mu);
+        g_pw.busy = VK_NULL_HANDLE;
+        const bool same = g_pw.sc == sc;
+        if (same && r != VK_TIMEOUT) {
+            g_pw.done = id;             /* (an error: that one left out) */
+        }
+        pthread_cond_broadcast(&g_pw.cv);
+        pthread_mutex_unlock(&g_pw.mu);
+        if (same && r == VK_SUCCESS) {
+            hle_host_display_vsync((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
+            if (!fed++) {
+                hle_log("xbased-hle-back", "present: the display's vsyncs from the presents (present wait), "
+                        "for the vblank");
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The id for a present into the swapchain (0: none, nothing waited for) */
+static uint64_t pw_id(void)
+{
+    if (!g_hvk.caps.present_wait || !g_ps.sc || g_ps.vmode != 1) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_pw.mu);
+    if (!g_pw.started) {
+        pthread_t t;
+        g_pw.started = true;
+        if (pthread_create(&t, NULL, pw_thread, NULL) == 0) {
+            pthread_detach(t);
+        } else {
+            g_hvk.caps.present_wait = false;
+        }
+    }
+    const uint64_t id = ++g_pw.next;
+    pthread_mutex_unlock(&g_pw.mu);
+    return g_hvk.caps.present_wait ? id : 0;
+}
+
+/* ... presented: the newest to wait for */
+static void pw_presented(uint64_t id)
+{
+    pthread_mutex_lock(&g_pw.mu);
+    if (g_pw.sc != g_ps.sc) {
+        g_pw.sc = g_ps.sc;
+        g_pw.done = id - 1;
+    }
+    g_pw.id = id;
+    pthread_cond_broadcast(&g_pw.cv);
+    pthread_mutex_unlock(&g_pw.mu);
+}
+
+/* sc about to go: no wait on it from now (one on it now ends first) */
+static void pw_forget(VkSwapchainKHR sc)
+{
+    if (!sc) {
+        return;
+    }
+    pthread_mutex_lock(&g_pw.mu);
+    if (g_pw.sc == sc) {
+        g_pw.sc = VK_NULL_HANDLE;
+        g_pw.id = g_pw.done = 0;
+    }
+    while (g_pw.busy == sc) {
+        pthread_cond_wait(&g_pw.cv, &g_pw.mu);
+    }
+    pthread_mutex_unlock(&g_pw.mu);
+}
+#else
+static void pw_forget(VkSwapchainKHR sc)
+{
+    (void)sc;
+}
+#endif
 
 static bool remote_images(void);
 
@@ -946,6 +1229,7 @@ static void drop_window(void)
     }
     drop_images();
     if (g_ps.sc) {
+        pw_forget(g_ps.sc);
         T.vkDestroySwapchainKHR(g_hvk.dev, g_ps.sc, NULL);
         g_ps.sc = VK_NULL_HANDLE;
     }
@@ -1000,7 +1284,12 @@ static bool make_swapchain(uint32_t w, uint32_t h)
                                          : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     const uint32_t vm = vsync_now();
-    if (vm != 1) {
+#ifdef XBASED_UWP
+    const bool newest = true;   /* the Xbox's V-Sync, below */
+#else
+    const bool newest = false;
+#endif
+    if (vm != 1 || newest) {
         uint32_t nm = 0;
         VkPresentModeKHR modes[16];
         if (vkGetPhysicalDeviceSurfacePresentModesKHR(g_hvk.phys, g_ps.surf, &nm, NULL) == VK_SUCCESS) {
@@ -1008,7 +1297,18 @@ static bool make_swapchain(uint32_t w, uint32_t h)
             vkGetPhysicalDeviceSurfacePresentModesKHR(g_hvk.phys, g_ps.surf, &nm, modes);
         }
         for (uint32_t i = 0; i < nm; i++) {
-            if (vm == 2) {
+            if (vm == 1) {
+                /* The Xbox: MAILBOX, the newest picture at each vsync,
+                 * whole (DXGI's interval 0 without its tearing flag). The
+                 * vblank lock (native/app/vsync.c) is the one clock: it
+                 * times each frame midway through a refresh, and nothing
+                 * here waits for a vsync. FIFO waited: a second present in
+                 * one refresh (a frame late for its vsync, the overlay's)
+                 * held the presenter until the vsync, and at 60 fps every
+                 * frame after it was a refresh late (as on the PC,
+                 * win_frame.c). */
+                pm = modes[i] == VK_PRESENT_MODE_MAILBOX_KHR ? modes[i] : pm;
+            } else if (vm == 2) {
                 /* adaptive: FIFO, an image late for its vblank shown at once (FIFO where there's none) */
                 pm = modes[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? modes[i] : pm;
             } else if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
@@ -1026,6 +1326,7 @@ static bool make_swapchain(uint32_t w, uint32_t h)
         /* a CoreWindow takes one swapchain at a time (DXGI's): the old one
          * gone before the new one is made */
         drop_images();
+        pw_forget(old);
         T.vkDestroySwapchainKHR(g_hvk.dev, old, NULL);
         old = g_ps.sc = VK_NULL_HANDLE;
 #endif
@@ -1044,6 +1345,7 @@ static bool make_swapchain(uint32_t w, uint32_t h)
     VkResult r = T.vkCreateSwapchainKHR(g_hvk.dev, &ci, NULL, &sc);
     drop_images();
     if (old) {
+        pw_forget(old);
         T.vkDestroySwapchainKHR(g_hvk.dev, old, NULL);
     }
     g_ps.sc = sc;
@@ -1059,6 +1361,7 @@ static bool make_swapchain(uint32_t w, uint32_t h)
                 pm == VK_PRESENT_MODE_FIFO_KHR                ? "on"
                 : pm == VK_PRESENT_MODE_FIFO_RELAXED_KHR      ? "adaptive (FIFO relaxed)"
                 : pm == VK_PRESENT_MODE_IMMEDIATE_KHR         ? "off (immediate)"
+                : vm == 1                                     ? "on (mailbox)"
                                                               : "off (mailbox)",
                 vm == 2 && pm == VK_PRESENT_MODE_FIFO_KHR ? " (adaptive: the surface has no FIFO relaxed)" : "");
     }
@@ -1071,6 +1374,7 @@ static bool make_swapchain(uint32_t w, uint32_t h)
     if (!imgs || ri != VK_SUCCESS) {
         hle_log("xbased-hle-back", "present: the swapchain's %u images: %d", ni, ri);
         g_free(imgs);
+        pw_forget(sc);
         T.vkDestroySwapchainKHR(g_hvk.dev, sc, NULL);
         g_ps.sc = VK_NULL_HANDLE;
         return false;
@@ -1131,6 +1435,12 @@ static bool g_osd_ff; /* fast forward's sign shown */
 
 static float g_clip_x = 1.0f, g_clip_y = 1.0f;
 static float g_grow_x = 1.0f, g_grow_y = 1.0f;
+static float g_frame_rect[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+
+void hle_present_frame_rect(float r[4])
+{
+    memcpy(r, g_frame_rect, sizeof(g_frame_rect));
+}
 
 void hle_present_set_growth(float kx, float ky)
 {
@@ -1149,6 +1459,37 @@ void hle_present_set_osd(float fps)
     g_osd = fps;
 }
 
+/* hle_present_set_calib's, packed (a byte each, the values +50): 0 Original */
+static uint64_t g_cal;
+
+static uint64_t cal_pack(const HleCalib *c)
+{
+    if (hle_calib_original(c)) {
+        return 0;
+    }
+    return (uint64_t)(c->limited ? 1 : 0) | (uint64_t)(hle_calib_clamp(c->bright) + 50) << 8 |
+           (uint64_t)(hle_calib_clamp(c->contrast) + 50) << 16 | (uint64_t)(hle_calib_clamp(c->sat) + 50) << 24 |
+           (uint64_t)(hle_calib_clamp(c->gamma) + 50) << 32;
+}
+
+static HleCalib cal_unpack(uint64_t v)
+{
+    HleCalib c = {0};
+    if (v) {
+        c.limited = (int)(v & 1);
+        c.bright = (int)(v >> 8 & 0xFF) - 50;
+        c.contrast = (int)(v >> 16 & 0xFF) - 50;
+        c.sat = (int)(v >> 24 & 0xFF) - 50;
+        c.gamma = (int)(v >> 32 & 0xFF) - 50;
+    }
+    return c;
+}
+
+void hle_present_set_calib(const HleCalib *c)
+{
+    __atomic_store_n(&g_cal, c ? cal_pack(c) : 0, __ATOMIC_RELAXED);
+}
+
 void hle_present_set_ff(bool on)
 {
     g_osd_ff = on;
@@ -1159,18 +1500,15 @@ void hle_present_set_ff(bool on)
  * (#554: FIFO RELAXED, the frame's presenter its own way). A change makes
  * the swapchain again at the next frame. The emulated display's 60 Hz
  * paces the frames either way (present.c).
- * The Xbox: always off. Its compositor shows whole frames, so off doesn't
- * tear there, and FIFO only added input lag. */
-#ifdef XBASED_UWP
-static int g_vsync = 0;
-#else
+ * The Xbox: always on, as MAILBOX (make_swapchain). Off, its presents cut
+ * the picture where they fell (#610: a line across I-Ninja and Jet Set
+ * Radio Future, midway down, where the vblank lock puts them). */
 static int g_vsync = 1;
-#endif
 
 void hle_present_set_vsync(int mode)
 {
 #ifdef XBASED_UWP
-    mode = 0;
+    mode = 1;
 #endif
     mode = mode < 0 || mode > 2 ? 1 : mode;
     if (mode != g_vsync) {
@@ -1213,6 +1551,10 @@ static struct {
     uint32_t nsub;              /* the refreshes a frame (hle_present_set_subframes) */
     uint32_t sub, cur_nsub;     /* this refresh's subframe, of */
     uint64_t sub_serial;        /* the frame the first was of */
+    int64_t sub_t0, frame_t0;   /* when the first was presented, and the frame's first */
+    int64_t frame_ns;           /* the time between frames, smoothed (0: not known) */
+    bool sub_moved;             /* this refresh's subframe not the one before's again */
+    bool stalled;               /* no new frame since one was late: scanned again and again */
     PsImg in, mid;              /* the console's lines through the ramp; the signal's at the place's width */
     uint64_t frames;            /* frames shown through them (the shaders' FrameCount) */
 } g_sl = { .lock = PTHREAD_MUTEX_INITIALIZER, .nsub = 1, .sub = 1, .cur_nsub = 1 };
@@ -1256,28 +1598,83 @@ void hle_present_set_subframes(uint32_t n)
     __atomic_store_n(&g_sl.nsub, n >= 1 && n <= 8 ? n : 1, __ATOMIC_RELAXED);
 }
 
+static uint32_t g_bfi;      /* black frame insertion: the last subframes black (#697) */
+
+/* when a frame's subframes start again with no new frame: a refresh after
+ * the next one was due (a stall, a pause: scanned again, as a tube does) */
+static int64_t sl_late_at(void)
+{
+    const int64_t f = g_sl.frame_ns ? g_sl.frame_ns : 16666667;
+    return g_sl.sub_t0 + f + f / (int64_t)(g_sl.cur_nsub ? g_sl.cur_nsub : 1);
+}
+
+/* Each refresh its own picture (the beam simulator's subframes, black
+ * frames): one still to come of this frame's, or a frame late. After the
+ * last nothing more till the next frame comes, or is late: its picture
+ * stays on the screen for the refresh. Drawn at once after the last, as
+ * fast as the loop ran (350 a second beside a 240 Hz display), the next
+ * frame's first subframe was let go for a later one (the frame process
+ * shows the newest it finds: the beam simulator's top of the screen left
+ * out of two frames in three), or held the frame's presenting up and put
+ * the next frame a refresh late (black frames, one in eight at 240 Hz). */
+static bool subframes_left(void)
+{
+    if (!(g_sl.run[SL_TUBE] || __atomic_load_n(&g_bfi, __ATOMIC_RELAXED)) ||
+        __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) <= 1) {
+        return false;
+    }
+    return g_ps.serial != g_sl.sub_serial || g_sl.sub < g_sl.cur_nsub || g_sl.stalled ||
+           (int64_t)hle_now_ns() >= sl_late_at();
+}
+
+void hle_present_set_bfi(uint32_t n)
+{
+    __atomic_store_n(&g_bfi, n <= 7 ? n : 7, __ATOMIC_RELAXED);
+}
+
 /* The V-Sync the pictures go out with: adaptive is on while the beam
  * simulator runs (each refresh a subframe of it: one shown torn would cut
  * its scan) */
 static uint32_t vsync_now(void)
 {
-    return g_vsync == 2 && __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) > 1 ? 1u : (uint32_t)g_vsync;
+    /* (black frames: each refresh its picture, none torn or skipped) */
+    return (g_vsync == 2 || __atomic_load_n(&g_bfi, __ATOMIC_RELAXED)) && __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) > 1
+               ? 1u : (uint32_t)g_vsync;
 }
 
-/* This refresh's subframe: the first with a new frame, then on in turn (a
- * frame shown for two vblanks scanned twice, as a tube does). */
+/* This refresh's subframe: the first with a new frame, then on in turn;
+ * after the last the same again till a new frame comes, or from the first
+ * once it's a refresh late (a frame shown for two vblanks scanned twice,
+ * as a tube does). */
 static void sl_subframe(void)
 {
     const uint32_t n = __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED);
+    const int64_t now = (int64_t)hle_now_ns();
+    bool moved = true;
     if (n <= 1) {
         g_sl.sub = 1;
     } else if (g_ps.serial != g_sl.sub_serial) {
+        const int64_t dt = now - g_sl.frame_t0;
+        if (g_sl.frame_t0 && dt > 2000000 && dt < 100000000) {
+            g_sl.frame_ns = g_sl.frame_ns ? g_sl.frame_ns + (dt - g_sl.frame_ns) / 8 : dt;
+        }
         g_sl.sub_serial = g_ps.serial;
         g_sl.sub = 1;
+        g_sl.sub_t0 = g_sl.frame_t0 = now;
+        g_sl.stalled = false;
+    } else if (g_sl.sub < n) {
+        g_sl.sub++;
+    } else if (g_sl.stalled || now >= sl_late_at()) {
+        /* scanned again, then again each frame's refreshes (not a refresh
+         * late each time: a stall's strobe slower than the frames') */
+        g_sl.sub = 1;
+        g_sl.sub_t0 = now;
+        g_sl.stalled = true;
     } else {
-        g_sl.sub = g_sl.sub % n + 1;
+        moved = false;      /* (an overlay's change before the next frame) */
     }
     g_sl.cur_nsub = n;
+    g_sl.sub_moved = moved;
 }
 
 /* The builder: each preset of the job made (its shaders compiled, its
@@ -1658,20 +2055,32 @@ bool hle_present_unchanged(HleWindow *win, uint64_t key)
         have_sc = g_rm.sh->src[g_rm.slot].vsync == vsync_now();
     }
 #endif
-    if (sl_pending() || (g_sl.run[SL_TUBE] && __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) > 1)) {
-        return false;   /* a preset to take up, or the tube's refreshes each presented */
+    if (hle_present_each_refresh()) {
+        return false;
     }
     if (ov_new() || g_ps.shot_want || !g_ps.shown || !win || win != g_ps.win || g_ps.stale || !have_sc ||
         key != g_ps.shown_key || ww != g_ps.wsize.width || wh != g_ps.wsize.height ||
-        hle_disp_gamma_seq() != g_ps.ramp_gen) {
+        hle_disp_gamma_seq() != g_ps.ramp_gen || __atomic_load_n(&g_cal, __ATOMIC_RELAXED) != g_ps.cal) {
         return false;
     }
+    return !hle_present_front_new();
+}
+
+bool hle_present_each_refresh(void)
+{
+    /* a preset to take up, or the tube's refreshes each presented, or the
+     * black ones between the frames (#697) */
+    return sl_pending() || subframes_left();
+}
+
+bool hle_present_front_new(void)
+{
     uint32_t gen, swap_id;
     const bool front = hle_disp_front(&gen, &swap_id);
     if (front != g_ps.have) {
-        return false;
+        return true;
     }
-    return !front || (gen == g_ps.f.gen && swap_id == g_ps.f.swap_id);
+    return front && (gen != g_ps.f.gen || swap_id != g_ps.f.swap_id);
 }
 
 /* ---- the frame's pictures (vk/share.h): a ring of shared images instead
@@ -2052,6 +2461,17 @@ static bool remote_begin(HleWindow *win, uint32_t *w, uint32_t *h)
      * reached yet held the queue for good) */
     const uint32_t idx = g_rm.next % HLE_SHARE_IMAGES;
     const volatile int64_t *freed = &g_rm.sh->src[g_rm.slot].freed;
+    /* Each refresh its own picture (the beam simulator's subframes, black
+     * frames): none before the frame has taken the last one, which it
+     * presents at V-Sync a refresh each (it takes the newest it finds) */
+    const int64_t last = (int64_t)(g_rm.next ? g_rm.val[(g_rm.next - 1) % HLE_SHARE_IMAGES] : 0);
+    for (int tries = 0; subframes_left() && *freed < last && tries < 2; tries++) {
+        if (g_rm.freed_ev) {
+            WaitForSingleObject(g_rm.freed_ev, 50);
+        } else {
+            Sleep(1);
+        }
+    }
     for (int tries = 0; *freed < (int64_t)g_rm.val[idx] && tries < 3; tries++) {
         if (g_rm.freed_ev) {
             WaitForSingleObject(g_rm.freed_ev, 100);
@@ -2308,7 +2728,7 @@ static bool g_smp_near;
 static void set_src(PsFrame *f, VkDescriptorSet ds, VkImageView src)
 {
     VkDescriptorImageInfo ii = { g_smp_near ? g_ps.smp_near : g_ps.smp, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorBufferInfo bi = { g_ps.ubo, (VkDeviceSize)(f - g_ps.fr) * PS_RAMP, 768 };
+    VkDescriptorBufferInfo bi = { g_ps.ubo, (VkDeviceSize)(f - g_ps.fr) * PS_RAMP, 768 + 16 };
     VkWriteDescriptorSet wr[2] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
           .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii },
@@ -2482,6 +2902,46 @@ static void img_pass(VkCommandBuffer cb, PsFrame *f, unsigned set, PsImg *t, VkP
                      const float extra[4])
 {
     img_pass_ds(cb, f, f->set[set], t, p, src, extra);
+}
+
+/* Binding b (2 or 3, the 2D smoothing's) of ds to sample v (before the
+ * window's pass: g_smp_near is off) */
+static void set_img(VkDescriptorSet ds, uint32_t b, VkImageView v)
+{
+    VkDescriptorImageInfo ii = { g_ps.smp, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = b,
+                                .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                .pImageInfo = &ii };
+    T.vkUpdateDescriptorSets(g_hvk.dev, 1, &wr, 0, NULL);
+}
+
+/* Smooth's pass (k_vs_tile's) over image t's tiles set in channel ch of the
+ * tile image (g_ps.tm, binding 3 of the set), from src; t's other pixels
+ * are left undefined (nothing reads them). */
+static void img_pass_tiles(VkCommandBuffer cb, PsFrame *f, unsigned set, PsImg *t, VkPipeline p, VkImageView src,
+                           float ch, const float extra[4])
+{
+    barrier(cb, t->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    rendering(cb, t->view, t->w, t->h, false);
+    if (p) {
+        const float pc[8] = { (float)t->w, (float)t->h, ch, (float)PS_TILE, extra[0], extra[1], extra[2], extra[3] };
+        VkDescriptorSet ds = f->set[set];
+        set_src(f, ds, src);
+        VkViewport vp = { 0, 0, (float)t->w, (float)t->h, 0.0f, 1.0f };
+        VkRect2D sc = { { 0, 0 }, { t->w, t->h } };
+        T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        T.vkCmdSetViewport(cb, 0, 1, &vp);
+        T.vkCmdSetScissor(cb, 0, 1, &sc);
+        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ps.pl, 0, 1, &ds, 0, NULL);
+        T.vkCmdPushConstants(cb, g_ps.pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+        T.vkCmdDraw(cb, 4, g_ps.tm.w * g_ps.tm.h, 0, 0);
+    }
+    T.vkCmdEndRendering(cb);
+    barrier(cb, t->img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
 /* How the frame meets the window, logged when that changes. */
@@ -2754,7 +3214,7 @@ static bool ov_init(void)
     }
     g_ov.inited = true;
     const uint32_t sets = OV_TEX_MAX + PS_FRAMES * 12;
-    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * sets },
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * sets },   /* g_ps.dsl's three */
                                    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sets } };
     VkDescriptorPoolCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -3031,6 +3491,7 @@ static void ov_scene(VkCommandBuffer cb, PsFrame *f, unsigned p, const float pc_
     k = mix64(k, key);
     k = mix64(k, (uint64_t)ww << 32 | wh);
     k = mix64(k, g_ps.ramp_gen);
+    k = mix64(k, g_ps.cal);
     k = mix64(k, (uint64_t)g_crt << 32 | (uint64_t)g_ps.fmt);
     uint32_t sxy[2];
     memcpy(&sxy[0], &pc_in[2], 4);
@@ -3282,10 +3743,26 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     const uint32_t ww = g_ps.wsize.width, wh = g_ps.wsize.height, iw = g_ps.ext.width, ih = g_ps.ext.height;
     uint8_t rgb[3][256];
     bool identity;
+    const uint64_t cal = __atomic_load_n(&g_cal, __ATOMIC_RELAXED);
+    bool remake = cal != g_ps.cal;
     if (hle_disp_gamma(rgb, &identity, &g_ps.ramp_gen)) {
         for (unsigned i = 0; i < 256; i++) {
             for (unsigned c = 0; c < 3; c++) {
-                g_ps.ramp[c][i] = identity ? (uint8_t)i : rgb[c][i];
+                g_ps.base[c][i] = identity ? (uint8_t)i : rgb[c][i];
+            }
+        }
+        remake = true;
+    }
+    if (remake) {
+        /* the game's ramp, then the calibration (#692) */
+        const HleCalib hc = cal_unpack(cal);
+        uint8_t curve[256];
+        hle_calib_curve(&hc, curve);
+        g_ps.cal = cal;
+        g_ps.sat = hle_calib_sat(&hc);
+        for (unsigned i = 0; i < 256; i++) {
+            for (unsigned c = 0; c < 3; c++) {
+                g_ps.ramp[c][i] = curve[g_ps.base[c][i]];
             }
         }
         for (unsigned i = 0; i < PS_FRAMES; i++) {
@@ -3294,6 +3771,8 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     }
     if (f->ramp_stale) {
         memcpy(g_ps.ubo_map + (size_t)g_ps.cur * PS_RAMP, g_ps.ramp, 768);
+        const float k[4] = {g_ps.sat, 0.0f, 0.0f, 0.0f};
+        memcpy(g_ps.ubo_map + (size_t)g_ps.cur * PS_RAMP + 768, k, sizeof(k));
         f->ramp_stale = false;
     }
     T.vkResetCommandPool(g_hvk.dev, f->pool, 0);
@@ -3309,42 +3788,58 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
      * (a second queue: the CPU saw the frame complete before it was
      * presented). A barrier of our own drained the GPU at every refresh. */
     /* The 2D smoothing (#582, k_fs_block's): the steps at the edges of the
-     * frame's 2D console pixels spread as a bilinear mix, into an image of
-     * ours which goes on as the frame, before FXAA (whose edges would break
-     * the blocks up). With the picture scaled up bilinearly or by FSR at a
+     * frame's 2D console pixels spread as a bilinear mix, into the tiles of
+     * an image of ours near them (k_fs_tiles'), which go on as the frame
+     * there, before FXAA (whose edges would break the blocks up): FXAA reads
+     * them, or without it Pick puts them in a picture of the whole frame.
+     * With the picture scaled up bilinearly or by FSR at a
      * render scale; nearest and integer scaling keep the console's pixels
      * square, the presets and the CRT filter take the console's lines,
      * downsampling to 1x too. */
-    bool smooth_done = false;
+    bool smooth_done = false, fxaa_pick = false;
     const uint32_t rs = MAX(g_hle_rscale, 1u);
     if (g_ps.have && rs > 1 && (upscale == HLE_UPSCALE_BILINEAR || upscale == HLE_UPSCALE_FSR) && !presets && !crt &&
-        down != 1 && g_ps.pipe[P_BLOCK] && g_ps.pipe[P_NEAR] && g_ps.pipe[P_RUN] && g_ps.pipe[P_SMOOTH]) {
+        down != 1 && g_ps.pipe[P_BLOCK] && g_ps.pipe[P_NEAR] && g_ps.pipe[P_RUN] && g_ps.pipe[P_SMOOTH] &&
+        g_ps.pipe[P_TILES] && g_ps.pipe[P_TILES2] && g_ps.pipe[P_PICK]) {
         const uint32_t bw = (g_ps.f.w + rs - 1) / rs, bh = (g_ps.f.h + rs - 1) / rs;
+        const uint32_t tw = (g_ps.f.w + PS_TILE - 1) / PS_TILE, th = (g_ps.f.h + PS_TILE - 1) / PS_TILE;
         static const char what[] = "2D smoothing";
         const VkFormat u8 = VK_FORMAT_R8G8B8A8_UNORM;
+        const float tile[4] = { (float)PS_TILE, 0.0f, 0.0f, 0.0f };
         if (img_target(&g_ps.bk, bw, bh, u8, what) && img_target(&g_ps.bn, bw, bh, u8, what) &&
             img_target(&g_ps.bp, bw, bh, u8, what) && img_target(&g_ps.sh, g_ps.f.w, g_ps.f.h, u8, what) &&
-            img_target(&g_ps.sm, g_ps.f.w, g_ps.f.h, u8, what)) {
+            img_target(&g_ps.sm, g_ps.f.w, g_ps.f.h, u8, what) && img_target(&g_ps.tc, tw, th, u8, what) &&
+            img_target(&g_ps.tm, tw, th, u8, what)) {
             if (g_ps.sm.serial != g_ps.serial) {
                 const float across[4] = { (float)rs, 0.0f, 0.0f, 0.0f }, downw[4] = { (float)rs, 1.0f, 0.0f, 0.0f };
-                img_pass(cb, f, SET_BLOCK, &g_ps.bk, g_ps.pipe[P_BLOCK], g_ps.f.view, across);
+                const float tiles[4] = { (float)rs, (float)PS_TILE, 0.0f, 0.0f };
+                static const float full[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+                img_pass(cb, f, SET_BLOCK, &g_ps.bk, block_pipe(rs), g_ps.f.view, across);
                 img_pass(cb, f, SET_NEAR, &g_ps.bn, g_ps.pipe[P_NEAR], g_ps.bk.view, across);
                 img_pass(cb, f, SET_RUN, &g_ps.bp, g_ps.pipe[P_RUN], g_ps.bn.view, across);
-                VkDescriptorImageInfo ii = { g_ps.smp, g_ps.bp.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-                VkWriteDescriptorSet wr[2];
+                img_pass(cb, f, SET_TILES, &g_ps.tc, g_ps.pipe[P_TILES], g_ps.bp.view, tiles);
+                /* read by Smooth's vertex shader too: a barrier over all later commands */
+                img_pass_rect(cb, f, f->set[SET_TILES2], &g_ps.tm, g_ps.pipe[P_TILES2], g_ps.tc.view, full, tile);
                 for (unsigned i = 0; i < 2; i++) {
-                    wr[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                                    .dstSet = f->set[i ? SET_SMOOTH_V : SET_SMOOTH], .dstBinding = 2,
-                                                    .descriptorCount = 1,
-                                                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                                    .pImageInfo = &ii };
+                    set_img(f->set[i ? SET_SMOOTH_V : SET_SMOOTH], 2, g_ps.bp.view);
+                    set_img(f->set[i ? SET_SMOOTH_V : SET_SMOOTH], 3, g_ps.tm.view);
                 }
-                T.vkUpdateDescriptorSets(g_hvk.dev, 2, wr, 0, NULL);
-                img_pass(cb, f, SET_SMOOTH, &g_ps.sh, g_ps.pipe[P_SMOOTH], g_ps.f.view, across);
-                img_pass(cb, f, SET_SMOOTH_V, &g_ps.sm, g_ps.pipe[P_SMOOTH], g_ps.sh.view, downw);
+                img_pass_tiles(cb, f, SET_SMOOTH, &g_ps.sh, g_ps.pipe[P_SMOOTH], g_ps.f.view, 1.0f, across);
+                img_pass_tiles(cb, f, SET_SMOOTH_V, &g_ps.sm, g_ps.pipe[P_SMOOTH], g_ps.sh.view, 1.0f, downw);
                 g_ps.sm.serial = g_ps.serial;
+                g_ps.sh.serial = 0;         /* Smooth's tiles across in it, not Pick's frame */
             }
-            src = g_ps.sm.view;
+            /* FXAA picks the pixels itself; without it Pick makes the whole
+             * picture, into sh (done with) */
+            fxaa_pick = fxaa && g_ps.pipe[P_FXAA] && g_ps.pipe[P_FXAA_PICK] &&
+                        img_target(&g_ps.fx, g_ps.f.w, g_ps.f.h, VK_FORMAT_R8G8B8A8_UNORM, "FXAA");
+            if (!fxaa_pick && g_ps.sh.serial != g_ps.serial) {
+                set_img(f->set[SET_PICK], 2, g_ps.sm.view);
+                set_img(f->set[SET_PICK], 3, g_ps.tm.view);
+                img_pass(cb, f, SET_PICK, &g_ps.sh, g_ps.pipe[P_PICK], g_ps.f.view, tile);
+                g_ps.sh.serial = g_ps.serial;
+            }
+            src = fxaa_pick ? g_ps.f.view : g_ps.sh.view;
             smooth_done = true;
         } else {
             g_ps.pipe[P_BLOCK] = VK_NULL_HANDLE;    /* no images for it: off */
@@ -3354,7 +3849,14 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         if (img_target(&g_ps.fx, g_ps.f.w, g_ps.f.h, VK_FORMAT_R8G8B8A8_UNORM, "FXAA")) {
             if (g_ps.fx.serial != g_ps.serial || g_ps.fx.smooth != smooth_done) {
                 static const float none[4];
-                img_pass(cb, f, SET_FXAA, &g_ps.fx, g_ps.pipe[P_FXAA], src, none);
+                if (fxaa_pick) {
+                    const float tile[4] = { (float)PS_TILE, 0.0f, 0.0f, 0.0f };
+                    set_img(f->set[SET_FXAA], 2, g_ps.sm.view);
+                    set_img(f->set[SET_FXAA], 3, g_ps.tm.view);
+                    img_pass(cb, f, SET_FXAA, &g_ps.fx, g_ps.pipe[P_FXAA_PICK], g_ps.f.view, tile);
+                } else {
+                    img_pass(cb, f, SET_FXAA, &g_ps.fx, g_ps.pipe[P_FXAA], src, none);
+                }
                 g_ps.fx.serial = g_ps.serial;
                 g_ps.fx.smooth = smooth_done;
             }
@@ -3369,6 +3871,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
      * to what's in sight */
     HleSlangImg sl_src = { 0 };
     bool sl = false;
+    const float full_x = sx, full_y = sy;   /* the whole frame's place (hle_present_frame_rect) */
     if (presets) {
         const float vx = fminf(fminf(sx, g_clip_x), 1.0f), vy = fminf(fminf(sy, g_clip_y), 1.0f);
         sl = sl_input(cb, f, src, sx, sy, vx, vy, (uint32_t)(vx * (float)iw + 0.5f), &sl_src);
@@ -3378,6 +3881,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
             sy = vy;
         }
     }
+    const float vis_x = sx, vis_y = sy;
     /* downsampling: a frame at a render scale above `down` averaged into
      * an image at the console's resolution times it, which goes on as the
      * frame (a new frame, FXAA's or not, or a new size: made again) */
@@ -3460,6 +3964,15 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         g_ps.up.down = dw != 0;
         g_ps.up.smooth = smooth_done;
     }
+    /* where the whole frame went: the presets' pass shows the part in sight
+     * alone, the rest past the window's edges */
+    {
+        const float gx = sl && vis_x > 0.0f ? full_x / vis_x : 1.0f, gy = sl && vis_y > 0.0f ? full_y / vis_y : 1.0f;
+        g_frame_rect[0] = rect[0] * gx;
+        g_frame_rect[1] = rect[1] * gy;
+        g_frame_rect[2] = rect[2] * gx;
+        g_frame_rect[3] = rect[3] * gy;
+    }
     /* the picture's pass: p over the frame's place, from `from` */
     unsigned p = P_BILINEAR;
     float pc[8] = { rect[0], rect[1], rect[2], rect[3], 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3515,7 +4028,19 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
      * (the rest it clears to black), before the rendering the rest draws in */
     bool tube_drawn = false;
     float tvp[4] = { 0 };
-    if (sl && tube && !cover) {
+    /* this refresh's subframe; with black frame insertion (#697) the last
+     * ones black, the overlay over them as over the others (not under a
+     * menu, nor for a screenshot) */
+    const uint32_t bfi = __atomic_load_n(&g_bfi, __ATOMIC_RELAXED);
+    if ((sl && tube && !cover) || bfi) {
+        sl_subframe();
+    }
+    const uint32_t blacks = bfi < g_sl.cur_nsub ? bfi : g_sl.cur_nsub - 1;
+    const bool black = bfi && !cover && !g_ps.shot_want && g_sl.sub > g_sl.cur_nsub - blacks;
+    if (black && sl && g_sl.sub == g_sl.cur_nsub && g_sl.sub_moved) {
+        g_sl.frames++;      /* (the shaders' FrameCount, as below) */
+    }
+    if (sl && tube && !cover && !black) {
         const uint32_t x0 = (uint32_t)((1.0f - sx) * 0.5f * (float)iw + 0.5f);
         const uint32_t y0 = (uint32_t)((1.0f - sy) * 0.5f * (float)ih + 0.5f);
         tvp[0] = (float)x0;
@@ -3523,20 +4048,21 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         tvp[2] = (float)(iw > 2 * x0 ? iw - 2 * x0 : 1);
         tvp[3] = (float)(ih > 2 * y0 ? ih - 2 * y0 : 1);
         const HleSlangImg out = { dst, g_ps.fmt, iw, ih };
-        sl_subframe();
         tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &out, tvp, g_sl.sub, g_sl.cur_nsub, 60.0f);
     }
     rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, tube_drawn ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR);
-    if (g_ps.have && !cover) {
+    if (g_ps.have && !cover && !black) {
         if (!tube_drawn) {
             g_smp_near = p == P_BILINEAR && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
             quad_clipped(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc, iw, ih);
             g_smp_near = false;
         }
         if (g_osd > 0 && g_ps.pipe[P_OSD]) {
-            /* top left, 4 digits each 0.022 of the window's height wide */
+            /* top left, as many digits as the number has (two at least, four
+             * at most), each 0.028 of the window's height wide */
             const float dh = 0.045f, dw = dh * 0.62f * (float)wh / (float)ww;
-            float oc[8] = { -0.98f, -0.97f, -0.98f + 4 * dw * 2, -0.97f + dh * 2, g_osd, 0, 0, 0 };
+            const int n = (int)(g_osd + 0.5f), cells = n >= 1000 ? 4 : n >= 100 ? 3 : 2;
+            float oc[8] = { -0.98f, -0.97f, -0.98f + (float)cells * dw * 2, -0.97f + dh * 2, g_osd, 0, (float)cells, 0 };
             quad(cb, f, SET_OSD, g_ps.pipe[P_OSD], src, oc, iw, ih);
         }
         if (g_osd_ff && g_ps.pipe[P_OSD]) {
@@ -3554,7 +4080,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
                 tvp[3] = sy * (float)ih;
             }
             sl_log(&in, &sl_src, tvp);
-            if (!tube_drawn || g_sl.cur_nsub <= 1 || g_sl.sub == g_sl.cur_nsub) {
+            if (!tube_drawn || g_sl.cur_nsub <= 1 || (g_sl.sub == g_sl.cur_nsub && g_sl.sub_moved)) {
                 g_sl.frames++;      /* the shaders' FrameCount: a frame's last subframe done */
             }
         } else {
@@ -3625,6 +4151,13 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
     VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = cpu_wait ? 0 : 1,
                             .pWaitSemaphores = &g_ps.drawn[g_ps.idx], .swapchainCount = 1,
                             .pSwapchains = &g_ps.sc, .pImageIndices = &g_ps.idx };
+#ifdef __linux__
+    const uint64_t pw = pw_id();
+    VkPresentIdKHR pidi = { .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &pw };
+    if (pw) {
+        pi.pNext = &pidi;
+    }
+#endif
     hle_vk_queue_lock();
     const int64_t ts0 = hle_now_ns();
     VkResult r = T.vkQueueSubmit2(g_hvk.queue, 1, &si, VK_NULL_HANDLE);
@@ -3660,6 +4193,11 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         g_ps.shown = true;
         g_ps.shown_key = key;
         g_ov.presented++;
+#ifdef __linux__
+        if (pw) {
+            pw_presented(pw);
+        }
+#endif
     }
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || (pr == VK_SUBOPTIMAL_KHR && g_ps.follows)) {
         g_ps.stale = true;

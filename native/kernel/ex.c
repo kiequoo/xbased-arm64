@@ -7,6 +7,8 @@
  * call into guest code).
  */
 #include "native/kernel/kernel.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/jvs.h"
 #include "native/core/xbe_load.h"
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
@@ -236,25 +238,38 @@ static const uint32_t k_eeprom_keys[][2][5] = {
     {{0x85F9E51A, 0xE04613D2, 0x6D86A50C, 0x77C32E3C, 0x4BD717A4},     /* debug */
      {0x5D7A9C6B, 0xE1922BEB, 0xB82CCDBC, 0x3137AB34, 0x486B52B3}},
 };
+/* The certificate key of the retail BIOS, by its HMAC midstates as well: the
+ * same on every retail console (saves on a memory unit and system link go
+ * between all revisions, and both are keyed from it). */
+static const uint32_t k_cert_key[2][5] = {
+    {0x432B4992, 0x3BAB3F8D, 0x45A301C7, 0x256B055B, 0xAB7BAF97},
+    {0xF380693E, 0x98ED4F6E, 0x739B79F9, 0x4A5FFC10, 0xC443D3B3},
+};
 static void eeprom_store(void);
 static uint8_t g_sec[0x30];             /* the section decrypted */
 static bool g_sec_plain;                /* kept in the clear (an image from before) */
 static unsigned g_sec_key;              /* the k_eeprom_keys entry it's under */
 
-static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
+/* HMAC-SHA1 under a key known by its midstates (inner, outer). */
+static void mid_hmac(const uint32_t mid[2][5], const uint8_t *data, size_t len, uint8_t out[20])
 {
     NcSha1 s;
     nc_sha1_init(&s);
-    memcpy(s.h, k_eeprom_keys[key][0], sizeof(s.h));
+    memcpy(s.h, mid[0], sizeof(s.h));
     s.len = 64;                         /* the key's inner block, done */
     nc_sha1_update(&s, data, len);
     uint8_t inner[20];
     nc_sha1_final(&s, inner);
     nc_sha1_init(&s);
-    memcpy(s.h, k_eeprom_keys[key][1], sizeof(s.h));
+    memcpy(s.h, mid[1], sizeof(s.h));
     s.len = 64;
     nc_sha1_update(&s, inner, sizeof(inner));
     nc_sha1_final(&s, out);
+}
+
+static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
+{
+    mid_hmac(k_eeprom_keys[key], data, len, out);
 }
 
 /* g_sec into the image, encrypted (its hash made anew). */
@@ -455,7 +470,17 @@ static void eeprom_sync_record(void)
  * by KeTickCount, sleeping 40 ms less 0.83 of the frame's ms, ~41 ms a frame
  * against 40 ms of two vblanks: one frame in 12 to 15 was a vblank late (60
  * ms, 24.2 fps; turning the camera, a judder). Without it, it waits for the
- * vblanks: every frame 40.0 ms apart. */
+ * vblanks: every frame 40.0 ms apart.
+ *
+ * With PAL-60 on, their 50 Hz mode's vblank comes at 60 Hz
+ * (nc_dev_nv2a_pal60_vblank), as PAL-60 runs the PAL titles that take it.
+ * 25 fps can't be shown evenly on a 60 Hz display, a frame two refreshes
+ * and the next three: on the Xbox Series X Halo juddered at Original, its
+ * input late, while Up to 30 was smooth. Halo's PAL release steps its game
+ * once a frame by NTSC's 1/30 s: at 25 fps it runs at five sixths of its
+ * speed (the assault rifle 12.5 rounds a second, 15 at 30 fps; every
+ * counter of the game's 25.7 a second against 30.7), at 30 fps at the
+ * speed of its NTSC release. PAL-60 off keeps the PAL console's 25 fps. */
 static bool title_pal50(uint32_t title_id)
 {
     return title_id == 0x4D530004u;     /* Halo: Combat Evolved */
@@ -530,8 +555,9 @@ static uint8_t *eeprom(NcKernel *k)
             const uint32_t v = nc_rd32(g_eeprom + 0x94);
             nc_wr32(g_eeprom + 0x94, pal60 ? v | NC_VIDEO_PAL60 : v & ~NC_VIDEO_PAL60);
             if (g_pal60 && !pal60) {
-                nc_log("xbased-native", "ex: PAL-60 off for %08x: it stays at 50 Hz and paces itself by the flag",
-                       k->title_id);
+                nc_log("xbased-native", "ex: PAL-60's flag off for %08x (it paces itself by it), its 50 Hz "
+                       "mode's vblank at 60 Hz", k->title_id);
+                nc_dev_nv2a_pal60_vblank(true);
             }
         }
         if (title_no_widescreen(k->title_id) && (nc_rd32(g_eeprom + 0x94) & NC_VIDEO_WIDESCREEN)) {
@@ -897,11 +923,19 @@ static uint64_t AvSetSavedDataAddress(NcKernel *k, NcFrame *f, const uint32_t *a
 #define AV_STANDARD_MASK         0x00000F00u
 #define AV_REFRESH_MASK          0x00C00000u
 
+/* The AV pack: the app's, a Chihiro's VGA (its board has no other output:
+ * Virtua Cop 3's D3D found no mode of its own on component and created no
+ * device). */
+static int av_pack(void)
+{
+    return nc_chihiro_on() ? NC_AV_PACK_VGA : g_av_pack;
+}
+
 /* The AV pack as the TV encoder's capabilities (AV_PACK_*) and as the system
  * controller's AV pack register (SMC 0x04) report it. */
 static uint32_t av_pack_caps(void)
 {
-    switch (g_av_pack) {
+    switch (av_pack()) {
     case NC_AV_PACK_STANDARD: return 1;
     case NC_AV_PACK_SCART: return 3;
     case NC_AV_PACK_VGA: return 5;
@@ -912,7 +946,7 @@ static uint32_t av_pack_caps(void)
 
 static uint32_t av_pack_smc(void)
 {
-    switch (g_av_pack) {
+    switch (av_pack()) {
     case NC_AV_PACK_STANDARD: return 0x06;
     case NC_AV_PACK_SCART: return 0x00;
     case NC_AV_PACK_VGA: return 0x02;
@@ -950,10 +984,13 @@ static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
     nc_log("xbased-native", "av: display mode %08x format %08x pitch %u fb %08x", a[2], a[3], a[4], a[5]);
     if (a[2]) {
         /* AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
-         * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. */
-        nc_dev_nv2a_refresh(a[2] & 0x40000000u ? 50 : 60);
+         * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. A VGA
+         * pack's modes are 60 Hz with the bit set (one of the DACs its RGB
+         * takes: a Chihiro's 0xC0060601), the games ran at 50 fps. */
+        const unsigned hz = av_pack() != NC_AV_PACK_VGA && (a[2] & 0x40000000u) ? 50 : 60;
+        nc_dev_nv2a_refresh(hz);
         nc_dev_nv2a_av_mode_set(a[2]);
-        nc_dev_nv2a_display_mode(a[4], a[3], a[2] & 0x40000000u ? 50 : 60, a[5]);
+        nc_dev_nv2a_display_mode(a[4], a[3], hz, a[5]);
     }
     return 0;
 }
@@ -1100,6 +1137,64 @@ void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAG
     nc_vm_wr32(k->vm, slot, va);
 }
 
+static const char *name_of(const char *path)
+{
+    const char *s = strrchr(path, '\\');
+    return s ? s + 1 : path;
+}
+
+/* A Chihiro game done (its operator's Test, a reboot after an error): what
+ * the Sega boot program would run next, without its menus. After Test the
+ * game's test program (its boot.id names it), the game again after
+ * anything else, and after the test mode (the test program, or one it
+ * chained to: Test pressed there moves its menus). A program chaining to
+ * another of the game's goes on as on the Xbox. True: the core stops for
+ * it. */
+/* the run is a Chihiro game's test mode: its test program, or one that
+ * chained to (nc_chihiro_test_run) */
+static bool chihiro_in_test(const NcKernel *k)
+{
+    const NcChihiroBootId *id = nc_chihiro_game();
+    return nc_chihiro_test_run() ||
+           (id && id->test[0] && !strcasecmp(name_of(k->image_path), name_of(id->test)));
+}
+
+static bool chihiro_next(NcKernel *k, NcFrame *f, uint32_t routine, uint32_t page)
+{
+    char xbe[LAUNCH_PATH_LEN] = "";
+    if (routine == 2 && page && nc_kernel_launch_xbe(nc_vm_host(k->vm, page), xbe, sizeof(xbe)) &&
+        strcasecmp(xbe, NC_DASHBOARD_PATH)) {
+        return false;
+    }
+    const NcChihiroBootId *id = nc_chihiro_game();
+    if (!id || !id->exe[0]) {
+        return false;
+    }
+    const bool in_test = chihiro_in_test(k);
+    const char *to = !in_test && id->test[0] && nc_jvs_test_pressed() ? id->test : id->exe;
+    static uint8_t pg[NC_LAUNCH_PAGE];
+    memset(pg, 0, sizeof(pg));
+    snprintf((char *)pg + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "\\Device\\CdRom0%s%s", to[0] == '\\' ? "" : "\\", to);
+    char path[512];
+    nc_kernel_relaunch_file(path, sizeof(path));
+    FILE *fp = fopen(path, "wb");
+    const bool ok = fp && fwrite(pg, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE && fputc(to == id->test, fp) != EOF;
+    if (fp) {
+        fclose(fp);
+    }
+    if (!ok) {
+        nc_log("xbased-native", "relaunch: can't write %s", path);
+        return false;
+    }
+    k->relaunch = true;
+    if (page) {
+        nc_mm_keep_drop(page);
+    }
+    nc_mm_keep_save(k, g_av_saved);
+    nc_kernel_request_stop(k, f, "Chihiro: %s done, relaunch into %s", name_of(k->image_path), to);
+    return true;
+}
+
 /* HalReturnToFirmware(Routine): 2 (ReturnFirmwareQuickReboot) with a launch
  * data page is XLaunchNewImage. The core can't reboot in place (its state
  * lives for one run), so the page goes to a file and the front end starts
@@ -1112,6 +1207,9 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
     const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
     char xbe[LAUNCH_PATH_LEN] = "", host[512];
     bool go = false;
+    if (nc_chihiro_on() && chihiro_next(k, f, a[0], page)) {
+        return 0;
+    }
     if (a[0] == 2 && page) {
         uint8_t *pg = nc_vm_host(k->vm, page);
         const bool named = nc_kernel_launch_xbe(pg, xbe, sizeof(xbe));
@@ -1123,7 +1221,10 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
         char path[512];
         nc_kernel_relaunch_file(path, sizeof(path));
         FILE *fp = fopen(path, "wb");
-        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE;
+        /* a Chihiro's test mode goes on in the program it chains to: a
+         * byte after the page says so (core.c) */
+        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE &&
+                        (!nc_chihiro_on() || fputc(chihiro_in_test(k), fp) != EOF);
         if (fp) {
             fclose(fp);
         }
@@ -1177,6 +1278,21 @@ static uint64_t HalReadSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     if (a[3]) {
         nc_vm_wr32(k->vm, a[3], v);
+    }
+    return NC_STATUS_SUCCESS;
+}
+
+/* HalWriteSMBusValue(Address, Command, WriteWord, DataValue): the SMC's
+ * reset register (command 2) powers the console off (0x80), resets it
+ * (0x01) or cycles its power (0x40); nxdk programs end that way. The game
+ * closes, as on HalInitiateShutdown. The LED, the fan and the TV encoder's
+ * writes go nowhere. */
+static uint64_t HalWriteSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if ((a[0] & 0xFE) == 0x20 && a[1] == 0x02 && (a[3] & 0xC1u)) {
+        k->quit = true;
+        nc_kernel_request_stop(k, f, "title %s the console through the SMC",
+                               a[3] & 0x80u ? "shut down" : "reset");
     }
     return NC_STATUS_SUCCESS;
 }
@@ -1302,6 +1418,23 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
     k->game_region = region & 1 ? 1 : region & 2 ? 2 : region & 4 ? 4 : 1;
     k->title_id = cert_ok && nc_vm_phys(k->vm, cert + 0x0B) != UINT32_MAX ? nc_vm_rd32(k->vm, cert + 0x08) : 0;
 
+    /* XboxLANKey: HMAC-SHA1(the certificate key, the certificate's LAN key at
+     * 0xB0), its first 16 bytes, as the console's kernel sets it for each
+     * title it starts. System link's key exchange starts from it: left zero,
+     * only other xbased consoles answered a game's search, never xemu or a
+     * console over XLink Kai (#642). XboxSignatureKey stays as it was (the
+     * saves made so far are signed under it). */
+    const uint32_t lan_va = data_va(k, "XboxLANKey");
+    if (lan_va && cert_ok && nc_vm_phys(k->vm, cert + 0xBF) != UINT32_MAX) {
+        uint8_t lan[16], d[20];
+        for (unsigned i = 0; i < sizeof(lan); i += 4) {
+            const uint32_t w = nc_vm_rd32(k->vm, cert + 0xB0 + i);
+            memcpy(lan + i, &w, 4);
+        }
+        mid_hmac(k_cert_key, lan, sizeof(lan), d);
+        memcpy(nc_vm_host(k->vm, lan_va), d, 16);
+    }
+
     /* XeImageFileName: ANSI_STRING { Length, MaximumLength, Buffer }. */
     const char *path = k->image_path[0] ? k->image_path : "\\Device\\CdRom0\\default.xbe";
     const uint32_t len = (uint32_t)strlen(path) + 1;
@@ -1395,7 +1528,7 @@ void nc_ex_register(NcKernel *k)
     nc_kernel_impl(k, "HalReturnToFirmware", HalReturnToFirmware);
     nc_kernel_impl(k, "HalInitiateShutdown", HalInitiateShutdown);
     nc_kernel_impl(k, "HalReadSMBusValue", HalReadSMBusValue);
-    nc_kernel_impl(k, "HalWriteSMBusValue", HalNothing);
+    nc_kernel_impl(k, "HalWriteSMBusValue", HalWriteSMBusValue);
     nc_kernel_impl(k, "HalReadSMCTrayState", HalReadSMCTrayState);
     nc_kernel_impl(k, "HalEnableSecureTrayEject", HalNothing);     /* the tray never opens */
     nc_kernel_impl(k, "FscGetCacheSize", FscGetCacheSize);

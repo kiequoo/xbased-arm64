@@ -54,6 +54,20 @@ enum {
      * time (SNK vs. Capcom's sprites in a fight: 38 fps instead of 58). */
     HLE_QUIRK_COPY_ALIGN = 1u << 5,
 #endif
+    /* No pipelines linked from libraries (vk/gpl.c): pipelines built whole,
+     * the interpreters too. AMD's own drivers crash in the link itself, at
+     * the first draw that needs a new one (Halo 2 on an RX 6600, #325;
+     * Azurik's training room on a Radeon 890M, 24.8.1, #548), while every
+     * validation check passes; drvcrash.c only turned them off from the run
+     * after such a crash. */
+    HLE_QUIRK_NO_GPL = 1u << 6,
+#ifdef XBASED_DOZEN
+    /* DXT cube maps decoded to A8R8G8B8 (pb/pbres.c), as on a GPU without
+     * BC: the Xbox's driver samples parts of a BC cube black although its
+     * faces hold the right blocks (read back after the copy, byte for
+     * byte). */
+    HLE_QUIRK_CUBE_DXT = 1u << 7,
+#endif
 };
 
 extern uint32_t g_hle_quirks;

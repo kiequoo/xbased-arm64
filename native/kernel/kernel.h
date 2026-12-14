@@ -26,10 +26,12 @@ extern "C" {
 #define NC_GDT_LIMIT     0x2Fu  /* the kernel's GDT: null, code 08, data 10, TSS 18, KPCR 20 and 28 */
 #define NC_KERNEL_PA     0x00010000u
 #define NC_KERNEL_SIZE   0x00040000u
-/* The top of RAM kept from boot: the GPU's instance memory (D3D's 20 KiB)
- * and the 64 KiB pad above it (kernel.c, MmClaimGpuInstanceMemory) */
+/* The top of RAM kept from boot: the GPU's instance memory (its 16 pages,
+ * as the console's kernel maps them; D3D's claim gives back the ones it
+ * leaves) and the 64 KiB pad above it (kernel.c, MmClaimGpuInstanceMemory) */
 #define NC_GPU_PAD       0x00010000u
-#define NC_GPU_TOP       (0x00005000u + NC_GPU_PAD)
+#define NC_GPU_INSTANCE  0x00010000u
+#define NC_GPU_TOP       (NC_GPU_INSTANCE + NC_GPU_PAD)
 #define NC_KCALL_VECTOR  0x3Fu
 /* In the KPCR's page, past its fields (guest code reads it at fs:): 1 while
  * DPCs are queued (timer.c), for the guest-code KfLowerIrql (kernel.c). */
@@ -45,6 +47,7 @@ extern "C" {
 #define NC_KORDINAL_SEH_NESTED    0x3F8u  /* the kernel's handler around a handler call */
 #define NC_KORDINAL_SEH_COLLIDED  0x3F7u  /* the same, during an unwind */
 #define NC_KORDINAL_APU_SPIN      0x3F5u  /* DirectSound waits on the GP DSP's mailbox (fixups.c) */
+#define NC_KORDINAL_FRAME_START   0x3F4u  /* Serious Sam begins a frame (fixups.c) */
 
 enum NcKAbi { NC_KABI_STDCALL, NC_KABI_FASTCALL, NC_KABI_CDECL, NC_KABI_DATA };
 
@@ -78,11 +81,17 @@ enum NcObType { NC_OB_THREAD, NC_OB_EVENT, NC_OB_SEMAPHORE, NC_OB_MUTANT, NC_OB_
                 NC_OB_DEVICE, NC_OB_SYMLINK, NC_OB_DIRECTORY, NC_OB_IOCOMPLETION, NC_OB_TYPES };
 
 #define NC_MAX_THREADS 128
-/* The Xbox kernel's handle table grows as it fills. Super Monkey Ball
- * Deluxe opens its disc's ~4100 files as it boots, most of them twice, and
- * keeps them open: at 4096 the rest failed, and a thread it created
- * suspended got no handle to be resumed by (its title movie never played). */
-#define NC_MAX_HANDLES 16384
+/* The Xbox kernel's handle table grows as it fills, and so does this one.
+ * Its first NC_HANDLES_FIXED slots are NcKernel's own (KERN keeps them);
+ * past them it grows a block at a time (ob.c, HNDL keeps those), up to
+ * NC_HANDLES_MAX. Super Monkey Ball Deluxe opens its disc's ~4100 files as
+ * it boots, most of them twice, and keeps them open: at 4096 the rest
+ * failed, and a thread it created suspended got no handle to be resumed by
+ * (its title movie never played). Battlestar Galactica makes an event each
+ * time it sets a pad's rumble and never closes it: some 1500 an hour of
+ * play, and at 16384 its rumble's wait failed and the game crashed (#717). */
+#define NC_HANDLES_FIXED 16384
+#define NC_HANDLES_MAX (1u << 20)       /* handles 4 to 0x3FFFFC; a block's 32 KiB as it's needed */
 #define NC_HANDLES_V1 4096              /* the table a KERN v1 state holds */
 #define NC_POOL_RANGES 8192
 
@@ -184,6 +193,11 @@ typedef struct NcThread {
     int boost;
     bool no_boost;
     int8_t saturation;              /* KeSetBasePriorityThread's +-16: +1, -1, else 0 */
+    /* The IRQL a thread waits at when it waited at DISPATCH_LEVEL or above
+     * (KTHREAD WaitIrql): the KPCR's while it waits is the other threads'
+     * and the idle loop's, which runs the DPCs, and it gets this one back
+     * when it runs again. 0: a wait at PASSIVE or APC level. */
+    uint8_t wait_irql;
     NcCpuContext ctx;
 } NcThread;
 
@@ -248,13 +262,14 @@ struct NcKernel {
     uint32_t pool_ex, pool_ob, pool_lost;   /* live ExAllocatePool bytes, object bytes,
                                                bytes a full free list dropped */
 
-    /* the handle table, stored as its first NC_HANDLES_V1 slots (handles)
-     * and, since KERN v2, the rest */
+    /* the handle table's first NC_HANDLES_FIXED slots, stored as its first
+     * NC_HANDLES_V1 (handles) and, since KERN v2, the rest; the slots past
+     * them are ob.c's (nc_ob_more_slot) */
     union {
-        NcHandle handle_table[NC_MAX_HANDLES];
+        NcHandle handle_table[NC_HANDLES_FIXED];
         struct {
             NcHandle handles[NC_HANDLES_V1];
-            NcHandle handles_more[NC_MAX_HANDLES - NC_HANDLES_V1];
+            NcHandle handles_more[NC_HANDLES_FIXED - NC_HANDLES_V1];
         };
     };
 
@@ -371,9 +386,20 @@ void nc_ob_mutant_owned(uint32_t mutant);
 void nc_ob_forget(void);
 uint32_t nc_ob_create(NcKernel *k, enum NcObType type, uint32_t body_size);
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type);
+/* A thread's id (its ETHREAD's UniqueThread), a handle of the thread as the
+ * Xbox kernel's are, and its close as the thread ends (ob.c) */
+uint32_t nc_ob_thread_id(NcKernel *k, uint32_t ethread);
+void nc_ob_thread_id_close(NcKernel *k, uint32_t ethread, uint32_t id);
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type);
 bool nc_ob_close(NcKernel *k, uint32_t handle);
 void nc_ob_register(NcKernel *k);
+/* The handle table's slots past NcKernel's (ob.c), for its state (HNDL):
+ * how many there are, slot NC_HANDLES_FIXED + j (NULL past them), and the
+ * table set back to NcKernel's slots and `slots` more, all free (false: no
+ * memory for them, or more than NC_HANDLES_MAX in all; none past then). */
+uint32_t nc_ob_more_slots(void);
+NcHandle *nc_ob_more_slot(uint32_t j);
+bool nc_ob_more_reset(uint32_t slots);
 /* Named objects (ob.c): an OBJECT_ATTRIBUTES' name (its length; "" none),
  * a new object's name kept, and a create of a name that exists: true with
  * the status (OBJ_OPENIF: a handle to it, STATUS_OBJECT_NAME_EXISTS). */
@@ -391,6 +417,11 @@ bool nc_ob_create_named(NcKernel *k, uint32_t attrs, const char *name, enum NcOb
 void nc_ke_frame_wait_request(NcKernel *k);
 void nc_ke_frame_take(NcKernel *k);
 void nc_ke_frame_flipped(void);
+/* the flips so far, the last one's time and now (the same clock) */
+uint32_t nc_ke_frame_flips(uint64_t *last_ns, uint64_t *now_ns);
+/* The running thread (its own code) waits as a frame latency hold does, for
+ * a flip past seq or max_ns, its registers kept: false if it can't wait */
+bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns);
 /* the holds so far that ended at their deadline, the flip they waited for
  * not come (any thread) */
 uint32_t nc_ke_frame_holds_timed_out(void);
@@ -487,6 +518,7 @@ void nc_kernel_set_pal60(bool on);
 void nc_kernel_set_clock(int64_t offset_ms);
 void nc_kernel_set_time_zone(int minutes_east);
 void nc_kernel_apu_spin(NcKernel *k, NcFrame *f);
+void nc_kernel_frame_start(NcKernel *k, NcFrame *f);
 
 /* seh.c: RtlRaiseException and RtlUnwind, and their stubs. */
 void nc_seh_register(NcKernel *k);

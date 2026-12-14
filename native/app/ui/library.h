@@ -16,6 +16,7 @@ typedef struct LibGame {
     XdGame g;               /* g.title: the name shown (the user's, if renamed) */
     UiTex *icon_tex, *cover_tex;
     bool cover_tried;       /* its file looked for */
+    uint8_t own_cover;      /* library.c's: 0 not looked at, 1 the key's cover, 2 a cover of its own (#671) */
 #ifdef XBASED_UWP
     bool icon_tried;        /* the same, its icon */
     unsigned pic_asked[2];  /* library.c's: the last read asked for (icon, cover) */
@@ -37,6 +38,8 @@ typedef struct LibGame {
     bool fetch_if_none;     /* queued by lib_fetch_all_covers: fetched only if there's no cover yet */
 #endif
     unsigned seen;          /* the scan pass that found it last */
+    bool loose;             /* not the library's: the disc in a drive (dash_disc.c), lib_adopt's */
+    uint8_t arc_key;        /* a Chihiro game's key: 0 not looked for yet, else 1 + nc_arc_key's (native/arcade/pic.h) */
 } LibGame;
 
 /* Scans the folders (folders: n paths, folders or game files) on a thread:
@@ -65,6 +68,10 @@ void lib_fetch_cover(LibGame *g);
 enum { LIB_COVER_GOT = 1, LIB_COVER_NONE, LIB_COVER_FAILED };
 int lib_fetch_ended(const LibGame *g);
 void lib_fetch_all_covers(void);
+/* A game read from where the scan doesn't look (the disc in a drive, g's
+ * own and kept: g->loose): its icon kept as the library's are, its box art
+ * fetched as theirs when fetch and it has none. */
+void lib_adopt(LibGame *g, bool fetch);
 const char *lib_fetch_status(void);   /* NULL: idle */
 /* The cover picker (the UI's thread): box art names for g, best first,
  * those that fit the game or (query not empty) have the words typed;
@@ -77,13 +84,19 @@ UiTex *lib_cover_preview(const char *name, bool *failed);
 /* g's cover set to a name's fetched picture: false if it isn't here yet. */
 bool lib_set_cover_name(LibGame *g, const char *name);
 void lib_poll(void);
+/* A Chihiro game's key (MAME's dump of its chip beside it) looked for
+ * again: NC_ARC_KEY_OK, _NONE or _OTHER (native/arcade/pic.h). The scan
+ * looks each time it passes; this, its page as it opens. */
+int lib_arc_key(LibGame *g);
+/* g can't be played: a Chihiro game without its key, as last looked */
+bool lib_locked(const LibGame *g);
 /* A game with this key ("%08X.%u", any case) is in the library (its file
  * found by the scan): its icon and cover are the library's. */
 bool lib_has_key(const char *key);
 void lib_shutdown(void);
 /* A PNG (or JPEG) file as a texture, NULL if it can't be read. */
 UiTex *lib_load_png(const char *path);
-/* The user's own for a game, kept in <data>/covers/custom.txt: a name
+/* The user's own for a game, kept in <data>/playtime.txt: a name
  * (NULL or "": the disc's again), hidden or not; hidden games are left out
  * of lib_count / lib_get unless shown. */
 void lib_set_name(LibGame *g, const char *name);
@@ -91,7 +104,7 @@ void lib_set_hidden(LibGame *g, bool hidden);
 void lib_show_hidden(bool show);
 /* The games hidden (the copies left out as lib_count leaves them out). */
 int lib_hidden_count(void);
-/* A favorite or not; played now (launched). Kept in custom.txt too. */
+/* A favorite or not; played now (launched). Kept in playtime.txt too. */
 void lib_set_favorite(LibGame *g, bool fav);
 /* The user's own order (#575): g put before `before` (NULL: last), the
  * games numbered again (those not in it yet after the rest, by title). */
@@ -110,6 +123,20 @@ int64_t lib_last_played_time(void);
 /* A picture file (PNG or JPEG) as the game's box art: false if it can't
  * be read. The UI's thread. */
 bool lib_set_cover_file(LibGame *g, const char *path);
+/* A game's own covers (its folder, covers/<key>): those downloaded, set
+ * from a file or copied there by hand, their file names (A to Z); a cover
+ * from before the folder is put in it first. */
+void lib_cover_dir(const LibGame *g, char *out, size_t n);
+int lib_cover_files(LibGame *g, char (*names)[256], int max);
+bool lib_cover_is(const LibGame *g, const char *name);    /* the one in use */
+bool lib_use_cover(LibGame *g, const char *name);
+/* (the one in use: the game's cover goes too, as lib_remove_cover's) */
+bool lib_delete_cover_file(LibGame *g, const char *name);
+UiTex *lib_cover_file_tex(const LibGame *g, const char *name);
+bool lib_has_cover(const LibGame *g);
+/* The cover taken off (it stays in the folder): the default card, and no
+ * cover downloaded for the game by itself again until one is set. */
+bool lib_remove_cover(LibGame *g);
 /* The game's title icon as a file: its PNG; *ico an ICO of it (made on
  * the first call). False without one. */
 bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in);

@@ -50,9 +50,11 @@ typedef struct HleCmdZRead {
  * colour surface src (same size), which a pass wrote after dst's last
  * write. Each word a << 24 | r << 16 | g << 8 | b there is D24S8 depth << 8 |
  * stencil to the NV2A: dst's depth becomes the word's top 24 bits (the back
- * end skips it when dst is newer). */
+ * end skips it when dst is newer). stencil: the low byte alone, as the
+ * stencil, the depth as it is (pbdraw.c zalias). */
 typedef struct HleCmdZWrite {
     uint32_t dst, src;          /* object ids */
+    uint32_t stencil;
 } HleCmdZWrite;
 
 /* The video overlay (UpdateOverlay / EnableOverlay): on = 0 turns it off;
@@ -150,6 +152,8 @@ typedef struct HleCmdSetRt {
     uint32_t rt, ds;            /* object ids, 0 = none */
 } HleCmdSetRt;
 
+#define HLE_XCLIP_MAX 8
+
 typedef struct HleCmdViewport {
     uint32_t x, y, w, h;        /* render-target pixels */
     float minz, maxz;
@@ -160,6 +164,11 @@ typedef struct HleCmdViewport {
      * instead of the viewport (the NV2A surface clip); clip 0 = the viewport */
     uint32_t clip;
     int32_t cx1, cy1, cx2, cy2;
+    /* An exclusive one (drawn outside its rectangles): what the viewport
+     * keeps outside them, xn rectangles [x1, y1, x2, y2) in render-target
+     * pixels; xclip with xn 0: nothing */
+    uint32_t xclip, xn;
+    int32_t xr[HLE_XCLIP_MAX][4];
 } HleCmdViewport;
 
 typedef struct HleRect {
@@ -309,9 +318,15 @@ typedef struct HleCmdDraw {
                                    against one HLE could not prepare */
     uint32_t tex_lin;           /* bit s: the stage's format is linear, sampled by texel
                                    coordinates (whatever the layout of a target there) */
+    uint32_t tex_zcol;          /* bit s: a linear D24S8 stage over a 32-bit colour
+                                   target's memory: the target's image, its texels the
+                                   depth words' bytes (as A8R8G8B8: the depth A, R, G
+                                   from high to low, the stencil B) */
     uint32_t tex_ord;           /* bits 2s..2s+1: the stage's 32-bit byte order where it
                                    samples an A8R8G8B8 target of another, or its 8-bit
-                                   format over an 8-bit target (HLE_DRAW_ORD_*) */
+                                   format over an 8-bit target (HLE_DRAW_ORD_*); bit
+                                   8 + s: an X8R8G8B8 stage over an A8R8G8B8 target, its
+                                   alpha read as 1 (HLE_DRAW_ORD_XA) */
     uint32_t tex_rect[HLE_TSS_STAGES];  /* a linear stage's own size, its IMAGE_RECT
                                            (width 28:16, height 12:0); 0 for the others */
     /* vertex programs and declarations */
@@ -364,6 +379,8 @@ typedef struct HleCmdDraw {
 /* (an 8-bit target's: its byte as the texture's channels) */
 #define HLE_DRAW_ORD_A8   1u        /* A8: (1, 1, 1, byte) */
 #define HLE_DRAW_ORD_AL8  2u        /* AL8: the byte in all four */
+/* (stage s's format has no alpha, the target's has: the texel's alpha is 1) */
+#define HLE_DRAW_ORD_XA(s) (1u << (8 + (s)))
 
 /* Vertex program microcode: nslots 4-dword instructions follow. */
 typedef struct HleCmdVsh {

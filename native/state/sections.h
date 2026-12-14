@@ -22,6 +22,9 @@ struct NcKernel *nc_state_kernel(void);
 NC_SECTION_FNS(ram)   /* native/state/vm_state.c: guest RAM */
 NC_SECTION_FNS(vm)    /* ... its page tables */
 NC_SECTION_FNS(kern)  /* native/kernel/kstate.c */
+NC_SECTION_FNS(hndl)  /* ...: the handle table past NcKernel's slots */
+bool nc_hndl_state_wanted(void);
+void nc_hndl_state_absent(void);
 NC_SECTION_FNS(thrd)  /* ... */
 NC_SECTION_FNS(timr)  /* native/kernel/timer.c */
 NC_SECTION_FNS(mm)    /* native/kernel/mm.c */
@@ -33,7 +36,9 @@ NC_SECTION_FNS(pbd)   /* hw/xbox/hle/pb/pbstate.c */
 NC_SECTION_FNS(apu)   /* native/dev/apu/state.c */
 NC_SECTION_FNS(aci)   /* native/dev/aci.c */
 NC_SECTION_FNS(usb)   /* native/dev/ohci.c (with the hub and the controllers) */
+NC_SECTION_FNS(xid)   /* native/dev/xid.c: the Steel Battalion controller's positions */
 NC_SECTION_FNS(nic)   /* native/dev/nvnet.c */
+NC_SECTION_FNS(arc)   /* native/arcade/arcstate.c: a Chihiro's boards */
 void nc_nic_state_absent(void);
 NC_SECTION_FNS(misc)  /* native/dev/ports.c */
 NC_SECTION_FNS(mods)  /* native/core/mods.c: the mods' XBE patches in the RAM */

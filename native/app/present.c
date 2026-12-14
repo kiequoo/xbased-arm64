@@ -19,6 +19,7 @@
 
 static int g_aspect = NC_ASPECT_AUTO;
 static bool g_widescreen;
+static bool g_ws_patch;     /* a widescreen patch on: auto's SD frames 16:9 (#532) */
 static int g_overscan;          /* percent: > 0 the edges cut off, < 0 a border */
 static int g_crop_h, g_crop_v;  /* console pixels off each side, off the top and bottom */
 static bool g_fxaa;
@@ -37,18 +38,6 @@ static struct {
     int fxaa, upscale;      /* -1: the setting's */
     bool average;
 } g_dbg = {-1, -1, true};
-
-static bool g_show_fps;
-
-void nc_present_set_show_fps(bool on)
-{
-    g_show_fps = on;
-}
-
-bool nc_present_show_fps(void)
-{
-    return g_show_fps;
-}
 
 int nc_upscale_from_name(const char *v)
 {
@@ -92,6 +81,11 @@ void nc_present_set_widescreen(bool on)
     g_widescreen = on;
 }
 
+void nc_present_set_widescreen_patch(bool on)
+{
+    g_ws_patch = on;
+}
+
 void nc_present_set_crop(int h, int v)
 {
     g_crop_h = h < 0 ? 0 : h > 96 ? 96 : h;
@@ -123,6 +117,7 @@ static void count_frames(void)
 {
     const uint64_t now = now_ns();
     const uint64_t presented = hle_disp_stats().presented;
+    nc_osd_tick(presented);
     if (!g_win_start_ns) {
         g_win_start_ns = now;
         g_win_presented = g_seen_presented = presented;
@@ -207,8 +202,9 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
          * adjust their field of view without setting D3DPRESENTFLAG_WIDESCREEN,
          * so the advisory flag is not a reliable discriminator. Games whose
          * own 16:9 shows less of their picture (ex.c title_no_widescreen,
-         * e.g. Crash Tag Team Racing) are opted out via nc_dev_nv2a_no_widescreen. */
-        if (fa < 1.6f && g_widescreen && !nc_dev_nv2a_no_widescreen()) {
+         * e.g. Crash Tag Team Racing) are opted out via nc_dev_nv2a_no_widescreen.
+         * A widescreen patch's picture is 16:9 whatever the console says (#532). */
+        if (fa < 1.6f && (g_ws_patch || (g_widescreen && !nc_dev_nv2a_no_widescreen()))) {
             fa = 16.0f / 9.0f;
         }
         break;
@@ -269,6 +265,9 @@ static void tween(float *sx, float *sy)
     g_cur_sy = *sy;
 }
 
+static uint64_t g_presented_ns;     /* the last picture's present */
+static uint64_t g_fresh_ns;         /* the last one with a new frame of the game's */
+
 /* With nothing new to show, the refresh goes by: the panel keeps the image,
  * and the loop waits for the next vsync, as acquiring an image paced it. */
 static void wait_next_vsync(void)
@@ -313,7 +312,21 @@ bool nc_present_frame(HleWindow *win)
                          (uint64_t)(uint32_t)g_crop_v << 32 | (uint64_t)(nc_dev_nv2a_av_mode() >> 16) << 40 |
                          (uint64_t)nc_dev_nv2a_av_title() << 56;
     const bool as_they_come = !nc_dev_nv2a_vblank_locked() || nc_dev_nv2a_vblank_timed();
-    if (!g_tween_t0 && hle_present_unchanged(win, key)) {
+    /* Without a new frame of the game's, the overlay's changes (a notice
+     * fading in or out, a menu's) go out with its next one while it sends
+     * them (one in the last 50 ms), and at most once a refresh when it
+     * doesn't. Presented each time the loop came round, each picture the
+     * frame filtered and scaled down from its render size again, up to 360
+     * a second beside the game's 60, the game's own frames waited behind
+     * them on the GPU: Dead or Alive 2 Ultimate at 5x on a GTX 1060 dropped
+     * frames as the notice of a screenshot faded (#628). */
+    const bool fresh = hle_present_front_new();
+    bool again = false;
+    if (g_presented_ns && !fresh && !hle_present_each_refresh()) {
+        const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(g_presented_ns);
+        again = now < (next ? next : g_presented_ns + 4000000ull) || now - g_fresh_ns < 50000000ull;
+    }
+    if (again || (!g_tween_t0 && hle_present_unchanged(win, key))) {
         if (as_they_come) {
             wait_next_frame(fronts);
         } else {
@@ -342,8 +355,13 @@ bool nc_present_frame(HleWindow *win)
         hle_present_set_growth(kx, ky);
         __atomic_store_n(&g_shown, true, __ATOMIC_RELAXED);
     }
-    hle_present_set_osd(g_show_fps ? (g_fps > 0 ? g_fps : 0.01f) : 0);
+    const float fps = nc_osd_fps();
+    hle_present_set_osd(nc_osd_level() ? (fps > 0 ? fps : 0.01f) : 0);
     hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
+    g_presented_ns = now_ns();
+    if (fresh) {
+        g_fresh_ns = g_presented_ns;
+    }
 #ifdef XBASED_UWP
     static uint32_t s_fronts;
     if (fronts != s_fronts) {

@@ -111,8 +111,12 @@ bool hle_overlay_key_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *frame, u
  * words (HleCmdZRead), outside a pass; slot: the frame's command buffer.
  * NULL = done, else why not. */
 /* HLE_OP_ZWRITE: colour surface src's words as depth surface dst's depth
- * (outside a render pass); NULL, or why it was skipped. */
-const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst);
+ * (outside a render pass), or (stencil_only) their low bytes as its stencil
+ * alone; NULL, or why it was skipped. */
+/* a visibility test (occlusion query) is open (vk/draw.c sblend_two_pass) */
+bool hle_back_vis_open(void);
+const char *hle_zwrite_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
+                            bool stencil_only);
 const char *hle_zread_pass(VkCommandBuffer cb, unsigned slot, HleVkSurf *src, HleVkSurf *dst,
                            const uint8_t map[4]);
 /* zread.c: colour surface src (SHADER_READ_ONLY after) at guest resolution
@@ -134,7 +138,9 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube);
 /* An A8R8G8B8 / X8R8G8B8 target's texels as a 32-bit texture of another
  * byte order over its memory reads them (ord: HLE_DRAW_ORD_*), an 8-bit
  * target's as A8 or AL8 do: a view with its channels reordered;
- * VK_NULL_HANDLE when s is no such target. */
+ * VK_NULL_HANDLE when s is no such target. ord | HLE_SURF_ORD_XA (ord 0
+ * too): a 32-bit target's alpha read as 1 (an X8R8G8B8 texture over it). */
+#define HLE_SURF_ORD_XA 4u
 VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord);
 /* s is L16 (a depth buffer's halves, zread): R8G8, the low byte red,
  * sampled as the NV2A's Y16 (1, high, low, 1). */
@@ -198,7 +204,7 @@ void hle_draw_rs_brief(uint32_t out[9]);
  * hle_draw_snap copies it and the draw samples the copy; hle_draw_snap_end
  * after the draw. */
 bool hle_draw_snap_needed(const HleCmdDraw *c, uint32_t rt_id);
-void hle_draw_snap(VkCommandBuffer cb, HleVkSurf *rt);
+void hle_draw_snap(VkCommandBuffer cb, HleVkSurf *rt, const HleCmdDraw *c);
 void hle_draw_snap_end(void);
 /* ... or, where the device has feedback loops, rt_id is a target of its own
  * and no stage reads it as a smaller texture (hle_draw_loop_ok), the target

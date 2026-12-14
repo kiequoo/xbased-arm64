@@ -42,6 +42,7 @@ static struct {
     char data_dir[MAX_PATH];
     char token[128];
     int port;
+    bool lan;                           /* listening on the network (the Xbox's), not 127.0.0.1 */
     uint64_t t0;                        /* GetTickCount64 at init */
     /* the window thread's command: posted, done */
     CRITICAL_SECTION mu;
@@ -75,6 +76,8 @@ static struct {
     } wt[WATCH_MAX];
     unsigned nwt;
     CRITICAL_SECTION wmu;
+    /* clients: each on a thread of its own, their commands one at a time */
+    CRITICAL_SECTION cmu;
 } g_dc;
 
 /* ---- the reply ---------------------------------------------------------------- */
@@ -333,6 +336,13 @@ static void run_window(const char *c, char *reply, size_t cap)
         sscanf(c + 6, "%f %f %u %d", &dx, &dy, &b, &held);
         nc_win_dev_mouse(dx, dy, b, held);
         snprintf(reply, cap, "{\"ok\":true}");
+    } else if (!strncmp(c, "gun ", 4)) {
+        float x = 0, y = 0;
+        unsigned b = 0;
+        int on = 0;
+        sscanf(c + 4, "%d %f %f %u", &on, &x, &y, &b);
+        nc_win_dev_gun(on, x, y, b);
+        snprintf(reply, cap, "{\"ok\":true}");
     } else if (!strcmp(c, "pause") || !strcmp(c, "resume")) {
         g_dc.paused = c[0] == 'p';
         g_dc.step_to = 0;
@@ -516,7 +526,7 @@ static void command(char *c, Out *o)
         hle_devcap_stats(stats, sizeof(stats));
         out(o, "{\"ok\":true,%s}", stats);
     } else if (!strncmp(c, "shot ", 5) || !strncmp(c, "act ", 4) || !strcmp(c, "pause") || !strcmp(c, "resume") ||
-               !strncmp(c, "step ", 5) || !strncmp(c, "mouse ", 6)) {
+               !strncmp(c, "step ", 5) || !strncmp(c, "mouse ", 6) || !strncmp(c, "gun ", 4)) {
         post_window(c, o);
     } else if (!strcmp(c, "quit")) {
         post_window("act quit", o);
@@ -576,6 +586,62 @@ static void command(char *c, Out *o)
     }
 }
 
+/* (a client's thread) its lines, each command's reply sent back */
+static DWORD WINAPI client_main(LPVOID arg)
+{
+    const SOCKET s = (SOCKET)(uintptr_t)arg;
+    char *reply = malloc(REPLY_MAX);
+    if (!reply) {
+        closesocket(s);
+        return 0;
+    }
+    bool authed = !g_dc.token[0];
+    char line[8192];
+    size_t have = 0;
+    for (;;) {
+        const int r = recv(s, line + have, (int)(sizeof(line) - 1 - have), 0);
+        if (r <= 0) {
+            break;
+        }
+        have += (size_t)r;
+        line[have] = 0;
+        char *nl;
+        while ((nl = strchr(line, '\n')) != NULL) {
+            *nl = 0;
+            if (nl > line && nl[-1] == '\r') {
+                nl[-1] = 0;
+            }
+            Out o = { reply, 0, REPLY_MAX };
+            reply[0] = 0;
+            if (!authed) {
+                authed = !strncmp(line, "auth ", 5) && !strcmp(line + 5, g_dc.token);
+                out(&o, authed ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"auth\"}");
+            } else {
+                EnterCriticalSection(&g_dc.cmu);
+                command(line, &o);
+                LeaveCriticalSection(&g_dc.cmu);
+            }
+            out(&o, "\n");
+            for (size_t sent = 0; sent < o.n;) {
+                const int w = send(s, reply + sent, (int)(o.n - sent), 0);
+                if (w <= 0) {
+                    break;
+                }
+                sent += (size_t)w;
+            }
+            const size_t used = (size_t)(nl + 1 - line);
+            memmove(line, nl + 1, have - used + 1);
+            have -= used;
+        }
+        if (have >= sizeof(line) - 1) {
+            have = 0;               /* (a line too long: dropped) */
+        }
+    }
+    closesocket(s);
+    free(reply);
+    return 0;
+}
+
 static DWORD WINAPI server_main(void *arg)
 {
     (void)arg;
@@ -585,7 +651,11 @@ static DWORD WINAPI server_main(void *arg)
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((u_short)g_dc.port);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (g_dc.lan && !g_dc.token[0]) {
+        nc_log("xbased-dev", "dev control: not on the network without XBASED_DEVCTL_TOKEN, 127.0.0.1 only");
+        g_dc.lan = false;
+    }
+    sa.sin_addr.s_addr = htonl(g_dc.lan ? INADDR_ANY : INADDR_LOOPBACK);
     /* (a run started again, a savestate's load: the run before holds the port
      * until it hands the window over, then exits; taken once it lets go) */
     SOCKET ls = INVALID_SOCKET;
@@ -604,54 +674,13 @@ static DWORD WINAPI server_main(void *arg)
         nc_log("xbased-dev", "dev control: port %d not taken (%d)", g_dc.port, WSAGetLastError());
         return 0;
     }
-    nc_log("xbased-dev", "dev control on 127.0.0.1:%d%s", g_dc.port, g_dc.token[0] ? " (token)" : "");
-    char *reply = malloc(REPLY_MAX);
+    nc_log("xbased-dev", "dev control on %s:%d%s", g_dc.lan ? "every address" : "127.0.0.1", g_dc.port,
+           g_dc.token[0] ? " (token)" : "");
     for (;;) {
         SOCKET s = accept(ls, NULL, NULL);
-        if (s == INVALID_SOCKET) {
-            continue;
+        if (s != INVALID_SOCKET) {
+            CloseHandle(CreateThread(NULL, 0, client_main, (LPVOID)(uintptr_t)s, 0, NULL));
         }
-        bool authed = !g_dc.token[0];
-        char line[8192];
-        size_t have = 0;
-        for (;;) {
-            const int r = recv(s, line + have, (int)(sizeof(line) - 1 - have), 0);
-            if (r <= 0) {
-                break;
-            }
-            have += (size_t)r;
-            line[have] = 0;
-            char *nl;
-            while ((nl = strchr(line, '\n')) != NULL) {
-                *nl = 0;
-                if (nl > line && nl[-1] == '\r') {
-                    nl[-1] = 0;
-                }
-                Out o = { reply, 0, REPLY_MAX };
-                reply[0] = 0;
-                if (!authed) {
-                    authed = !strncmp(line, "auth ", 5) && !strcmp(line + 5, g_dc.token);
-                    out(&o, authed ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"auth\"}");
-                } else {
-                    command(line, &o);
-                }
-                out(&o, "\n");
-                for (size_t sent = 0; sent < o.n;) {
-                    const int w = send(s, reply + sent, (int)(o.n - sent), 0);
-                    if (w <= 0) {
-                        break;
-                    }
-                    sent += (size_t)w;
-                }
-                const size_t used = (size_t)(nl + 1 - line);
-                memmove(line, nl + 1, have - used + 1);
-                have -= used;
-            }
-            if (have >= sizeof(line) - 1) {
-                have = 0;               /* (a line too long: dropped) */
-            }
-        }
-        closesocket(s);
     }
     return 0;
 }
@@ -662,10 +691,19 @@ void nc_devctl_init(const char *data_dir, NcCore *core)
     g_dc.t0 = GetTickCount64();
     snprintf(g_dc.data_dir, sizeof(g_dc.data_dir), "%s", data_dir);
     const char *p = getenv("XBASED_DEVCTL_PORT"), *t = getenv("XBASED_DEVCTL_TOKEN");
+    const char *b = getenv("XBASED_DEVCTL_BIND");
     g_dc.port = p && *p ? atoi(p) : 47860;
     snprintf(g_dc.token, sizeof(g_dc.token), "%s", t ? t : "");
+    /* "lan" (any address): the tools on another machine, as on the Xbox, where
+     * the control is reached from the PC; the default there */
+#ifdef XBASED_UWP
+    g_dc.lan = !b || !*b || !strcmp(b, "lan");
+#else
+    g_dc.lan = b && !strcmp(b, "lan");
+#endif
     InitializeCriticalSection(&g_dc.mu);
     InitializeCriticalSection(&g_dc.wmu);
+    InitializeCriticalSection(&g_dc.cmu);
     InitializeConditionVariable(&g_dc.cv);
     nc_mods_vblank_hook = on_vblank;
     CreateThread(NULL, 0, server_main, NULL, 0, NULL);

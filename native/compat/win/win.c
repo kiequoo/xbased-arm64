@@ -362,6 +362,26 @@ int nc_pthread_setname_np(pthread_t t, const char *name)
     return 0;
 }
 
+uintptr_t nc_thread_cpu_clock(pthread_t t)
+{
+    HANDLE h = pthread_gethandle(t), d = NULL;
+    if (!h || !DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, THREAD_QUERY_LIMITED_INFORMATION,
+                               FALSE, 0)) {
+        return 0;
+    }
+    return (uintptr_t)d;
+}
+
+uint64_t nc_thread_cpu_ns(uintptr_t clk)
+{
+    FILETIME c, e, k, u;
+    if (!clk || !GetThreadTimes((HANDLE)clk, &c, &e, &k, &u)) {
+        return 0;
+    }
+    return (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) *
+           100u;
+}
+
 void nc_win_thread_name(const char *name)
 {
     thread_describe(GetCurrentThread(), name);

@@ -101,7 +101,17 @@
 #define MAX_SENT 4096
 #define SENT_SLOTS (2 * MAX_SENT)
 
+/* The objects: MAX_OBJS targets of their own, and on top of them up to
+ * MAX_TREE_OBJS more for the cubes' and mipmaps' own objects and their
+ * views, which never go to make room (evict_slot). Counted with the targets,
+ * a scene of many cubes left the targets a few slots, and they took each
+ * other's every frame: Virtual Pool gives the balls reflection cubes of
+ * their own, six faces drawn in two formats, and an 8-ball rack's eleven
+ * cubes and their views were 139 objects. Its depth buffer found no slot,
+ * the frame's draws had no pass, and the match began on a black screen and
+ * then without its table (#691). */
 #define MAX_OBJS 128
+#define MAX_TREE_OBJS 256
 #define MAX_ZREADS 16
 #define SCAN_IDLE_NS 100000000              /* nothing presented this long: the title isn't flipping */
 #define SCAN_NOFLIP_NS 8000000              /* ... one that hasn't flipped for NOFLIP_NS: each vblank */
@@ -217,13 +227,15 @@ static struct {
     bool rt_named;                      /* SET_SURFACE_COLOR_OFFSET since the last look: the
                                            title named its colour target (obj_owns) */
     uint32_t rt, ds;                    /* the bound targets' object ids */
+    uint32_t za_rt, za_ds;              /* a colour target holding depth buffer za_ds's words
+                                           for draws into its stencil (zalias), 0 none */
     uint32_t rt_w, rt_h;                /* the targets' physical size */
     uint32_t aa_x, aa_y;                /* their antialiasing scale (1, 2) */
     uint32_t frame_rt, frame_aa_x, frame_aa_y;  /* the last colour target bound that
                                                    covers the display, its antialiasing
                                                    (swap) */
     uint32_t shown_ax, shown_ay;        /* the antialiasing of the frame shown (shown_id) */
-    PbObj objs[MAX_OBJS];
+    PbObj objs[MAX_OBJS + MAX_TREE_OBJS];
     unsigned nobjs;
     uint32_t made;                      /* the object last made (evict_slot) */
     uint64_t binds;                     /* targets bound (PbObj.bound's clock) */
@@ -780,6 +792,24 @@ static PbObj *evict_slot(uint32_t keep_lo, uint32_t keep_hi)
     return best;
 }
 
+/* Whether a new object takes a free slot: the targets of their own (not a
+ * cube's or mipmaps' own objects, nor their views) under MAX_OBJS, and the
+ * table not full. Else one goes (evict_slot). */
+static bool obj_room(void)
+{
+    if (g_pd.nobjs < MAX_OBJS) {
+        return true;
+    }
+    if (g_pd.nobjs >= MAX_OBJS + MAX_TREE_OBJS) {
+        return false;
+    }
+    unsigned tree = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        tree += g_pd.objs[i].owner || g_pd.objs[i].d.parent;
+    }
+    return g_pd.nobjs - tree < MAX_OBJS;
+}
+
 /* The colour targets a filter's taps read (obj_native): at guest resolution
  * when made again (evicted, a savestate's load), not scaled for a frame
  * first. */
@@ -941,14 +971,14 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
         return best;
     }
     PbObj *o;
-    if (g_pd.nobjs < MAX_OBJS) {
+    if (obj_room()) {
         o = &g_pd.objs[g_pd.nobjs++];
     } else {
         o = evict_slot(0, 0);
         if (!o) {
             static unsigned s_full;
             if (s_full++ < 8) {
-                hle_log("xbased-hle-pb", "surface %08x: all %u objects in use (first 8 logged)", pa, MAX_OBJS);
+                hle_log("xbased-hle-pb", "surface %08x: all %u objects in use (first 8 logged)", pa, g_pd.nobjs);
             }
             return 0;
         }
@@ -1473,7 +1503,7 @@ static void writeback_reads(uint32_t id, bool reads)
     rb->arena_off = HLE_RB_DIRECT;
     rb->rows = len / d->pitch;
     const uint64_t lv = hle_fe_last_value() + 1;                /* the next submission */
-    hle_res_rb_land(rb, fb, len, lv, false);
+    hle_res_rb_land(rb, fb, len, lv, false, 0, 0);
     hle_barrier_arm(d->pa, len, lv);
     if (reads) {
         hle_barrier_guard(d->pa, len);
@@ -1486,6 +1516,51 @@ static void writeback_reads(uint32_t id, bool reads)
         obj_landing_queued(o);
     }
     g_pd.writebacks++;
+}
+
+/* Depth buffers over the same memory, with its pitch and format, one over
+ * the top-left corner of the other (a smaller colour target drawn with a
+ * bigger one's depth buffer: the NV2A addresses that buffer at the smaller
+ * size) are one memory: the one bound takes, over that corner, what the
+ * others wrote since its own last write, oldest first. Taking it isn't a
+ * write of its own (no copy back unless it is written). TOCA Race Driver
+ * draws its cars' shadow silhouettes into a 256 x 256 target, depth-tested
+ * against the corner of the main depth buffer as the frame's first draws
+ * leave it; the corner kept what a pass drawn once as the race loaded had
+ * written there, and each car lost its shadow's middle where that pass had
+ * been nearer (#719). */
+static void ds_shared_corner(void)
+{
+    PbObj *x = g_pd.ds_obj;
+    if (!x || x->id != g_pd.ds || !x->d.pitch || x->owner || x->d.parent) {
+        return;
+    }
+    const PbObj *newer[8];
+    unsigned n = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        const PbObj *o = &g_pd.objs[i];
+        if (o == x || o->d.pa != x->d.pa || o->written <= x->written) {
+            continue;
+        }
+        if (o->owner || o->d.parent || o->d.pitch != x->d.pitch || o->d.xfmt != x->d.xfmt || n == 8) {
+            return;                         /* written since some other way: as before */
+        }
+        unsigned k = n++;
+        for (; k && newer[k - 1]->written > o->written; k--) {
+            newer[k] = newer[k - 1];
+        }
+        newer[k] = o;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        HleCmdCopy *c = begin(HLE_OP_COPY, sizeof(*c));
+        memset(c, 0, sizeof(*c));
+        c->src = newer[i]->id;
+        c->dst = x->id;
+        c->nrects = 1;
+        c->rect[0] = (HleRect){ 0, 0, (int32_t)MIN(newer[i]->d.w, x->d.w), (int32_t)MIN(newer[i]->d.h, x->d.h) };
+        hle_fe_commit();
+        x->written = newer[i]->written;
+    }
 }
 
 /* A D24S8 depth target bound over the memory of a 32-bit colour target of
@@ -1509,9 +1584,63 @@ static void zwrite_from_colour(uint32_t ds)
             HleCmdZWrite *z = begin(HLE_OP_ZWRITE, sizeof(*z));
             z->dst = ds;
             z->src = o->id;
+            z->stencil = 0;
             hle_fe_commit();
             return;
         }
+    }
+}
+
+/* The stencil drawn through a colour target over the depth buffer's own
+ * memory: a 32-bit colour target at the bound D24S8 buffer's address, blue
+ * alone written, is the words' low byte, the stencil, to the NV2A. Scaler
+ * counts its shadow volumes so, +1 on the faces toward the camera and -1 on
+ * those turned away (two-sided lighting) through ADDSIGNED, then darkens
+ * where the stencil went above its clear; the colour image apart from the
+ * depth one, the counts never reached the stencil and the hero cast no
+ * shadow (#682). The colour image takes the depth buffer's words before the
+ * first such draw (HLE_OP_ZREAD), and its blue goes back as the stencil
+ * before the next draw or clear that isn't one (HLE_OP_ZWRITE, the stencil
+ * alone: the depth stays as it is). */
+static void zalias_store(void)
+{
+    if (!g_pd.za_rt) {
+        return;
+    }
+    HleCmdZWrite *z = begin(HLE_OP_ZWRITE, sizeof(*z));
+    z->dst = g_pd.za_ds;
+    z->src = g_pd.za_rt;
+    z->stencil = 1;
+    hle_fe_commit();
+    g_pd.za_rt = g_pd.za_ds = 0;
+}
+
+static void zalias(void)
+{
+    const PbObj *ro = g_pd.rt_obj, *zo = g_pd.ds_obj;
+    const HleFmtInfo *ri = ro && zo && ro->d.pa == zo->d.pa && R(0x0358) == 0x00000001u &&
+                           (zo->d.xfmt == HLE_XFMT_D24S8 || zo->d.xfmt == HLE_XFMT_LIN_D24S8) &&
+                           ro->d.w == zo->d.w && ro->d.h == zo->d.h ? hle_fmt_info(ro->d.xfmt) : NULL;
+    uint8_t map[4];
+    if (!ri || (ri->flags & HLE_FI_DEPTH) || ri->bpp != 32 || !hle_res_zread_map(ro->d.xfmt, map)) {
+        zalias_store();
+        return;
+    }
+    if (g_pd.za_rt == ro->id && g_pd.za_ds == zo->id) {
+        return;
+    }
+    zalias_store();
+    HleCmdZRead *z = begin(HLE_OP_ZREAD, sizeof(*z));
+    z->dst = ro->id;
+    z->src = zo->id;
+    memcpy(z->map, map, 4);
+    hle_fe_commit();
+    g_pd.za_rt = ro->id;
+    g_pd.za_ds = zo->id;
+    static unsigned s_logged;
+    if (s_logged++ < 4) {
+        hle_log("xbased-hle-pb", "colour target %u over depth buffer %u (%08x %ux%u): its blue is the "
+                "stencil", ro->id, zo->id, zo->d.pa, zo->d.w, zo->d.h);
     }
 }
 
@@ -1521,8 +1650,8 @@ static void zwrite_from_colour(uint32_t ds)
  * exclusive (outside). Unused ones: D3D sets the first over the whole
  * surface (w x h) when it clips nothing, and leaves the rest at 0, one pixel
  * at the origin. The used ones' box, [x1, y1, x2, y2), clips an inclusive
- * set (their union when they're apart); an exclusive one isn't done (a
- * scissor can't). False: no clip. */
+ * set (their union when they're apart); an exclusive one is
+ * window_clip_out's. False: no clip (or an exclusive one). */
 static bool window_clip(uint32_t w, uint32_t h, int32_t r[4])
 {
     int32_t b[4] = { INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN };
@@ -1542,6 +1671,100 @@ static bool window_clip(uint32_t w, uint32_t h, int32_t r[4])
     }
     memcpy(r, b, sizeof(b));
     return true;
+}
+
+/* An exclusive window clip: its used rectangles (as window_clip reads them),
+ * logical pixels [x1, y1, x2, y2). Group S Challenge's bumper view draws the
+ * scene round its rear-view box so (D3D's SetScissors, Exclusive), then the
+ * rear view inside it, inclusive: drawn over the box, the scene's depth
+ * there hid the rear view (#702). The count; 0: inclusive, or none. */
+static unsigned window_clip_out(uint32_t w, uint32_t h, int32_t r[8][4])
+{
+    unsigned n = 0;
+    if (!(R(NV097_SET_WINDOW_CLIP_TYPE) & 1)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        const uint32_t x = R(NV097_SET_WINDOW_CLIP_HORIZONTAL + 4 * i), y = R(NV097_SET_WINDOW_CLIP_VERTICAL + 4 * i);
+        const int32_t x1 = x & 0xFFF, x2 = ((x >> 16) & 0xFFF) + 1, y1 = y & 0xFFF, y2 = ((y >> 16) & 0xFFF) + 1;
+        if ((!x && !y) || (x1 == 0 && y1 == 0 && x2 >= (int32_t)w && y2 >= (int32_t)h)) {
+            continue;
+        }
+        r[n][0] = x1;
+        r[n][1] = y1;
+        r[n][2] = x2;
+        r[n][3] = y2;
+        n++;
+    }
+    return n;
+}
+
+/* What of b [x1, y1, x2, y2) lies outside the n rectangles ex: disjoint
+ * rectangles in out (bands between their edges, each band's free spans, a
+ * span grown down while the band below has it too). The count; over max:
+ * more than out holds. */
+static unsigned rect_outside(const int32_t b[4], int32_t ex[][4], unsigned n, int32_t out[][4], unsigned max)
+{
+    int32_t ys[2 + 2 * 8];
+    unsigned ny = 0, k = 0;
+    ys[ny++] = b[1];
+    ys[ny++] = b[3];
+    for (unsigned i = 0; i < n; i++) {
+        ys[ny++] = MIN(MAX(ex[i][1], b[1]), b[3]);
+        ys[ny++] = MIN(MAX(ex[i][3], b[1]), b[3]);
+    }
+    for (unsigned i = 1; i < ny; i++) {
+        for (unsigned j = i; j > 0 && ys[j - 1] > ys[j]; j--) {
+            const int32_t t = ys[j];
+            ys[j] = ys[j - 1];
+            ys[j - 1] = t;
+        }
+    }
+    for (unsigned j = 0; j + 1 < ny; j++) {
+        const int32_t top = ys[j], bot = ys[j + 1];
+        if (top >= bot) {
+            continue;
+        }
+        /* the band's excluded spans, by their left edge */
+        int32_t sp[8][2];
+        unsigned ns = 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (ex[i][1] <= top && ex[i][3] >= bot && ex[i][0] < ex[i][2]) {
+                unsigned at = ns++;
+                for (; at > 0 && sp[at - 1][0] > ex[i][0]; at--) {
+                    sp[at][0] = sp[at - 1][0];
+                    sp[at][1] = sp[at - 1][1];
+                }
+                sp[at][0] = ex[i][0];
+                sp[at][1] = ex[i][2];
+            }
+        }
+        int32_t x = b[0];
+        for (unsigned s = 0; s <= ns; s++) {
+            const int32_t end = s < ns ? MIN(sp[s][0], b[2]) : b[2];
+            if (end > x) {
+                unsigned m = 0;
+                while (m < k && !(out[m][0] == x && out[m][2] == end && out[m][3] == top)) {
+                    m++;
+                }
+                if (m < k) {
+                    out[m][3] = bot;
+                } else if (k == max) {
+                    return max + 1;
+                } else {
+                    out[k][0] = x;
+                    out[k][1] = top;
+                    out[k][2] = end;
+                    out[k][3] = bot;
+                    k++;
+                }
+            }
+            if (s < ns) {
+                x = MAX(x, sp[s][1]);
+            }
+        }
+    }
+    return k;
 }
 
 /* A video mode set since the display last followed one: the display is its
@@ -1761,6 +1984,7 @@ static void sync_rt(void)
         s->rt = rt;
         s->ds = ds;
         hle_fe_commit();
+        ds_shared_corner();
         rt_cpu_sync(rt);
         g_pd.rt_fresh = true;
         g_pd.vp_key[0] = g_pd.vp_key[1] = ~0u;
@@ -1799,13 +2023,34 @@ static void sync_rt(void)
         v->h = swz ? h : ch * sy;
         v->minz = 0.0f;
         v->maxz = 1.0f;
-        int32_t r[4];
+        int32_t r[4], ex[8][4];
+        unsigned nex;
         if (window_clip(swz ? w : cx + cw, swz ? h : cy + ch, r)) {
             v->clip = 1;
             v->cx1 = MAX(r[0] * (int32_t)g_pd.aa_x, (int32_t)v->x);
             v->cy1 = MAX(r[1] * (int32_t)g_pd.aa_y, (int32_t)v->y);
             v->cx2 = MIN(r[2] * (int32_t)g_pd.aa_x, (int32_t)(v->x + v->w));
             v->cy2 = MIN(r[3] * (int32_t)g_pd.aa_y, (int32_t)(v->y + v->h));
+        } else if (v->w && v->h && (nex = window_clip_out(swz ? w : cx + cw, swz ? h : cy + ch, ex))) {
+            /* drawn outside its rectangles: the parts of the viewport left */
+            const int32_t b[4] = { (int32_t)v->x, (int32_t)v->y, (int32_t)(v->x + v->w), (int32_t)(v->y + v->h) };
+            for (unsigned i = 0; i < nex; i++) {
+                ex[i][0] *= (int32_t)g_pd.aa_x;
+                ex[i][1] *= (int32_t)g_pd.aa_y;
+                ex[i][2] *= (int32_t)g_pd.aa_x;
+                ex[i][3] *= (int32_t)g_pd.aa_y;
+            }
+            const unsigned k = rect_outside(b, ex, nex, v->xr, HLE_XCLIP_MAX);
+            if (k <= HLE_XCLIP_MAX) {
+                v->xclip = 1;
+                v->xn = k;
+            } else {
+                static unsigned s_logged;
+                if (s_logged++ < 4) {
+                    hle_log("xbased-hle-pb", "window clip: %u exclusive rectangles leave more than %u parts, "
+                            "not clipped", nex, HLE_XCLIP_MAX);
+                }
+            }
         }
         hle_fe_commit();
     }
@@ -1910,6 +2155,7 @@ static float zfloat_clear(uint32_t v, bool z24)
 static void clear(uint32_t flags)
 {
     sync_rt();
+    zalias_store();
     uint32_t hr = R(NV097_SET_CLEAR_RECT_HORIZONTAL), vr = R(NV097_SET_CLEAR_RECT_VERTICAL);
     /* the rect in logical pixels, the surface's scaled by its antialiasing */
     const int32_t ax = (int32_t)MAX(g_pd.aa_x, 1u), ay = (int32_t)MAX(g_pd.aa_y, 1u);
@@ -2203,13 +2449,26 @@ void hle_pbd_trap(void)
 
 static uint32_t object_at(uint32_t pa);
 
+static int64_t g_frame_us = 33333;      /* the game's frame time, smoothed (atomic) */
+
+int64_t hle_pbd_frame_us(void)
+{
+    return __atomic_load_n(&g_frame_us, __ATOMIC_RELAXED);
+}
+
 /* A frame presented: the frame rate in the log every 5 s (perf A/B from the
- * log: xbased-hle-fps). */
+ * log: xbased-hle-fps), and the game's frame time (a pause or a load's gap
+ * left out). */
 static void fps_log(void)
 {
-    static int64_t s_t0;
+    static int64_t s_t0, s_last;
     static unsigned s_n, s_n0;
     const int64_t now = g_get_monotonic_time();
+    if (s_last && now - s_last < 200000) {
+        const int64_t f = __atomic_load_n(&g_frame_us, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_frame_us, f + (now - s_last - f) / 8, __ATOMIC_RELAXED);
+    }
+    s_last = now;
     s_n++;
     if (!s_t0) {
         s_t0 = now;
@@ -3018,7 +3277,7 @@ static bool face_target(const PbObj *o, uint32_t pa, uint32_t w, uint32_t bytes)
  * targets' (over [lo, hi)). NULL if none can go. */
 static PbObj *owner_slot(uint32_t lo, uint32_t hi)
 {
-    if (g_pd.nobjs < MAX_OBJS) {
+    if (obj_room()) {
         return &g_pd.objs[g_pd.nobjs++];
     }
     PbObj *o = evict_slot(lo, hi);
@@ -3973,11 +4232,12 @@ static PbObj *grow_target(PbObj *o, uint32_t th)
     return t;
 }
 
-static uint32_t texture(unsigned s, bool *unset, bool *lin)
+static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
 {
     uint32_t b = 64 * s;
     *unset = false;
     *lin = false;
+    *zcol = false;
     if (!(R(NV097_SET_TEXTURE_CONTROL0 + b) & 0x40000000u)) {
         *unset = true;
         return 0;
@@ -4038,9 +4298,19 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
      * (coh_mem_newer: a copy into it, its twin's image landed there, the
      * title's writes): the memory is what the NV2A samples */
     coh_adopt();
+    /* nor a cube's face or a texture level's view (its owner's image, which
+     * the coherence doesn't keep: the title's writes there go unseen)
+     * smaller than a swizzled texture: that memory holds the title's data
+     * since, read as a texture of its own. The Matrix: Path of Neo decodes
+     * its movies into two 512 x 256 textures, one of them over a face of a
+     * 64 x 64 cube drawn before; each frame from that one sampled the face,
+     * and the movie flashed white (#573) */
+    const uint32_t sw = fi && !(fi->flags & HLE_FI_LIN) ? 1u << ((fmt >> 20) & 0xF) : 0;
+    const uint32_t sh = sw ? 1u << ((fmt >> 24) & 0xF) : 0;
     for (unsigned i = 0; !dxt && i < g_pd.nobjs; i++) {
         PbObj *o = &g_pd.objs[i];
-        const HleFmtInfo *oi = o->d.pa == pa && !o->owner ? hle_fmt_info(o->d.xfmt) : NULL;
+        const HleFmtInfo *oi = o->d.pa == pa && !o->owner &&
+                               !(o->d.parent && (sw > o->d.w || sh > o->d.h)) ? hle_fmt_info(o->d.xfmt) : NULL;
         if (oi && !!(oi->flags & HLE_FI_DEPTH) == want_depth && (!best || o->bound > best->bound) &&
             (want_depth || !coh_mem_newer(o))) {
             best = o;
@@ -4070,6 +4340,31 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
                 coh_wait(lv);
             }
             best = NULL;
+        }
+    }
+    /* A linear D24S8 texture over a 32-bit colour target's memory, no depth
+     * buffer there: the depth words a draw wrote as colour, compared as a
+     * shadow buffer (vk/draw.c, psh.c shadow_sample). Splinter Cell Pandora
+     * Tomorrow copies pieces of its passing train's 1024 x 512 shadow buffer,
+     * read as A8R8G8B8, into 128 x 128 colour targets, and its light shafts
+     * compare their depth with those; with no texture the stage was white,
+     * every compare passed and the shafts shone through the tunnel's walls
+     * instead of its windows (#540) */
+    if (want_depth && !best && code == HLE_XFMT_LIN_D24S8) {
+        const uint32_t tp = R(NV097_SET_TEXTURE_CONTROL1 + b) >> 16, tr = R(NV097_SET_TEXTURE_IMAGE_RECT + b);
+        PbObj *col = NULL;
+        for (unsigned i = 0; i < g_pd.nobjs; i++) {
+            PbObj *o = &g_pd.objs[i];
+            const HleFmtInfo *oi = o->d.pa == pa && !o->owner ? hle_fmt_info(o->d.xfmt) : NULL;
+            if (oi && !(oi->flags & HLE_FI_DEPTH) && oi->bpp == 32 && o->d.pitch == tp &&
+                o->d.w >= (tr >> 16) && o->d.h >= (tr & 0xFFFF) && (!col || o->written > col->written)) {
+                col = o;
+            }
+        }
+        if (col && !coh_mem_newer(col)) {
+            rt_cpu_sync(col->id);
+            *zcol = true;
+            return col->id;
         }
     }
     if (best) {
@@ -4109,7 +4404,7 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
     if (!t->id) {
         if (g_pd.ntex >= TEX_MAX) {
             tex_evict();
-            return texture(s, unset, lin);
+            return texture(s, unset, lin, zcol);
         }
         memcpy(t->key, key, sizeof(key));
         t->id = g_pd.next_id++;
@@ -4165,14 +4460,31 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
     if (redefine) {
         const uint32_t h5[5] = { HLE_COMMON_TYPE_TEXTURE | 1, off, sx, fmt, size };
         uint32_t bytes = 0;
-        coh_pend_wait(pa, hle_draw_tex_bytes(h5));  /* a copy queued into its texels lands first */
-        t->ok = hle_draw_tex_define(t->id, h5, pal, npal, &bytes) != 0;
+        const uint32_t want = hle_draw_tex_bytes(h5);
+        coh_pend_wait(pa, want);                    /* a copy queued into its texels lands first */
+        /* its writes' count and edges taken, then its pages cleaned, then
+         * its texels copied: a store of the guest's CPU, which runs beside
+         * the decoder, lands either before the clean (the copy has it) or
+         * faults after it and counts, and the next use defines the texture
+         * again. Copied first, cleaned and counted after, a store between the
+         * copy and the count went in neither and stayed out for good: Halo 2
+         * draws its menus' letters into one texture as they load from its
+         * cache drive, and with the console's drive timing a letter now and
+         * then never showed ("CAMPAI N OPTIONS", #663) */
         t->pa = pa;
+        t->bytes = want;
+        if (want) {
+            tex_edges_set(t);
+            hle_mem_written(pa, want);
+        }
+        t->ok = hle_draw_tex_define(t->id, h5, pal, npal, &bytes) != 0;
         t->bytes = bytes;
         t->pal_hash = pal_hash;
         if (t->ok) {
-            hle_mem_written(pa, bytes);             /* clean from this definition on */
-            tex_edges_set(t);
+            if (bytes != want) {                    /* (a size of its own: counted and cleaned after) */
+                tex_edges_set(t);
+                hle_mem_written(pa, bytes);
+            }
             mem_supersedes(pa, bytes);
             g_pd.tex_defs++;
         }
@@ -4225,6 +4537,24 @@ static uint32_t tex_order(unsigned s, uint32_t id)
     default:
         return 0;
     }
+}
+
+/* Stage s samples an A8R8G8B8 colour target (id) as X8R8G8B8: the NV2A's
+ * texture unit reads its alpha as 1 whatever the target's bytes hold. The
+ * Third Age clears its frame to alpha 0, draws the scene without touching
+ * alpha and builds its glow from the frame read as X8R8G8B8, each tap
+ * weighted by that alpha: read as the target's own A8R8G8B8 the glow was
+ * nothing, and the intro's green haze was gone (#624). */
+static bool tex_x_alpha(unsigned s, uint32_t id)
+{
+    switch (HLE_FMT_CODE(R(NV097_SET_TEXTURE_FORMAT + 64 * s))) {
+    case HLE_XFMT_X8R8G8B8: case HLE_XFMT_LIN_X8R8G8B8:
+        break;
+    default:
+        return false;
+    }
+    const PbObj *o = obj_of(id);
+    return o && !o->owner && (o->d.xfmt == HLE_XFMT_A8R8G8B8 || o->d.xfmt == HLE_XFMT_LIN_A8R8G8B8);
 }
 
 static void state(void)
@@ -4464,7 +4794,7 @@ static unsigned writeback_range(uint32_t pa, uint32_t end, bool gpu_newer, const
         rb->pitch = next->d.pitch;
         rb->arena_off = HLE_RB_DIRECT;
         rb->rows = len / next->d.pitch;
-        hle_res_rb_land(rb, fb, len, v, false);
+        hle_res_rb_land(rb, fb, len, v, false, 0, 0);
         hle_barrier_arm(next->d.pa, len, v);
         hle_fe_commit();
         wb_note(next->d.pa, len, v);
@@ -4751,13 +5081,14 @@ static uint32_t flat2d(bool ff)
         return 0;
     }
     float row[4] = { 0.0f, 0.0f, 0.0f, 1.0f };     /* the w: row . v0 */
-    bool v0w = false;
+    bool v0w = false, dph = false;                  /* dph: v0's w taken as 1 (a DPH) */
     if (ff) {
         memcpy(row, &g_pd.r[0x06B0 >> 2], sizeof(row));   /* SET_COMPOSITE_MATRIX row 3 */
     } else if (!g_pd.vuse_ok) {
         return 0;
     } else if (g_pd.vuse.wpos >= 0 && g_pd.vuse.wpos < HLE_VSH_CONSTANTS) {
         memcpy(row, g_pd.consts[g_pd.vuse.wpos], sizeof(row));
+        dph = g_pd.vuse.wdph;
     } else if (g_pd.vuse.wdep == 0) {
         return 1;                           /* the constants' alone */
     } else if (g_pd.vuse.wdep == HLE_VSH_WDEP_V0W) {
@@ -4811,7 +5142,7 @@ static uint32_t flat2d(bool ff)
             }
             hle_vimm_element(fmt & 0xFF, src, v);
         }
-        const float wv = v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + v[3] * row[3];
+        const float wv = v[0] * row[0] + v[1] * row[1] + v[2] * row[2] + (dph ? 1.0f : v[3]) * row[3];
         if (!have) {
             w0 = wv;
             have = true;
@@ -5145,18 +5476,26 @@ static void comb_taps(HleCmdDraw *d, uint64_t prog)
 
 /* A program's draw done (draw_prim): its vertices (the joins' separators
  * not), the places its last 6 take; vsize: an inline array's vertex bytes */
-static void fogc_after(uint32_t n, uint32_t vsize)
+static uint32_t fogc_last(uint32_t n, uint32_t pos[6], uint32_t *np)
 {
-    uint32_t pos[6], np = 0, nv = 0;
+    uint32_t nv = 0;
+    *np = 0;
     for (uint32_t i = n; i-- > 0;) {
         if (!g_pd.nimm && !g_pd.ninl && g_pd.idx[i] == JOIN_SEP) {
             continue;
         }
-        if (np < 6) {
-            pos[np++] = i;                      /* the last first */
+        if (*np < 6) {
+            pos[(*np)++] = i;                   /* the last first */
         }
         nv++;
     }
+    return nv;
+}
+
+static void fogc_after(uint32_t n, uint32_t vsize)
+{
+    uint32_t pos[6], np;
+    const uint32_t nv = fogc_last(n, pos, &np);
     if (g_fogc.on) {
         const unsigned i = fogc_prog(g_fogc.cur);
         if (g_fogc.p[i].ok && g_fogc.p[i].writes && np == 6) {
@@ -5176,6 +5515,72 @@ static void fogc_after(uint32_t n, uint32_t vsize)
                           &g_fogc.ring[(g_fogc.next + nv - np + v) % 6]);
             }
         }
+    }
+    g_fogc.next = (g_fogc.next + nv) % 6;
+}
+
+/* A fixed-function vertex's fog coordinate, as shader/ffhw.c's: by
+ * SET_FOG_GEN_MODE (mode) from the eye-space point, the model views weighted
+ * by SET_SKIN_MODE (skin) */
+static float fogc_ff(const float in[ATTRS][4], unsigned mode, unsigned skin)
+{
+    if (mode == 0) {
+        return in[4][3] < 0.0f ? 0.0f : in[4][3] > 1.0f ? 1.0f : in[4][3];
+    }
+    if (mode > 3) {
+        return in[5][0];
+    }
+    static const uint8_t k_n[7] = { 0, 2, 2, 3, 3, 4, 4 }, k_mix[7] = { 0, 1, 0, 1, 0, 1, 0 };
+    const unsigned n = skin < 7 ? k_n[skin] : 0, mix = skin < 7 ? k_mix[skin] : 0;
+    float t[4] = { 0.0f, 0.0f, 0.0f, 0.0f }, wn = 1.0f;
+    for (unsigned i = 0; i < (n ? n : 1); i++) {
+        float wi = 1.0f, m[16];
+        if (n && mix && i == n - 1) {
+            wi = wn;
+        } else if (n) {
+            wi = in[1][i];
+            wn -= mix ? wi : 0.0f;
+        }
+        regs_f(m, 0x0480 + 64 * i, 16);         /* SET_MODEL_VIEW_MATRIX i */
+        for (unsigned r = 0; r < 4; r++) {
+            t[r] += (in[0][0] * m[4 * r] + in[0][1] * m[4 * r + 1] + in[0][2] * m[4 * r + 2] +
+                     in[0][3] * m[4 * r + 3]) * wi;
+        }
+    }
+    const float d = t[3] != 0.0f && t[3] != 1.0f ? t[3] : 1.0f;
+    const float e[3] = { t[0] / d, t[1] / d, t[2] / d };
+    if (mode == 1) {
+        return sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+    }
+    float pl[4];
+    regs_f(pl, 0x09D0, 4);                      /* SET_FOG_PLANE */
+    const float f = pl[0] * e[0] + pl[1] * e[1] + pl[2] * e[2] + pl[3];
+    return mode == 3 ? fabsf(f) : f;
+}
+
+/* A fixed-function draw done with fog on: its vertices take places as a
+ * program's do, each leaving its fog coordinate. The transform engine runs
+ * the fixed function's microcode through the same 6 output buffers
+ * (envytools xf/intro: a copy for each vertex in flight), so a program
+ * writing no oFog after it finds that fog. V-Rally 3 draws its cars' shadow
+ * mask through such a program right after the shadow map's fixed-function
+ * depth pass: given the fog an earlier program had left 700 away instead,
+ * the mask came out the fog's colour and a pale blue patch followed the car
+ * (#687). With fog off nothing changes (what the engine leaves then is
+ * unknown). */
+static void fogc_after_ff(uint32_t n, uint32_t vsize)
+{
+    if (__atomic_exchange_n(&g_fogc_idle, false, __ATOMIC_ACQ_REL)) {
+        g_fogc.next = 0;
+    }
+    uint32_t pos[6], np;
+    const uint32_t nv = fogc_last(n, pos, &np);
+    fogc_run();
+    const unsigned mode = R(0x02A0) & 7, skin = R(0x0328) & 7;
+    for (unsigned v = 0; v < np; v++) {
+        float in[ATTRS][4];
+        fogc_inputs(pos[np - 1 - v], vsize, in);
+        g_fogc.ring[(g_fogc.next + nv - np + v) % 6] = fogc_ff((const float (*)[4])in, mode, skin);
     }
     g_fogc.next = (g_fogc.next + nv) % 6;
 }
@@ -5259,6 +5664,7 @@ static void emit(HleCmdDraw *d)
         g_pd.blk_curgen = g_pd.curgen;
         g_pd.blk_value = hle_fe_last_value();   /* after arena(): it may have kicked */
     }
+    zalias();
     rt_first_write(false);
     if (g_pd.rt_obj) {
         PbObj *ro = g_pd.rt_obj;
@@ -5281,13 +5687,15 @@ static void emit(HleCmdDraw *d)
         ds_written();                   /* depth test and writes, or stencil writes */
     }
     for (unsigned s = 0; s < 4; s++) {
-        bool unset, lin;
-        d->tex[s] = texture(s, &unset, &lin);
+        bool unset, lin, zcol;
+        d->tex[s] = texture(s, &unset, &lin, &zcol);
         d->tex_unset |= (uint32_t)unset << s;
         d->tex_lin |= (uint32_t)lin << s;
+        d->tex_zcol |= (uint32_t)zcol << s;
         /* per draw: the state cache isn't rebuilt when only a texture changes */
         d->tex_rect[s] = lin ? R(NV097_SET_TEXTURE_IMAGE_RECT + 64 * s) : 0;
         d->tex_ord |= tex_order(s, d->tex[s]) << 2 * s;
+        d->tex_ord |= tex_x_alpha(s, d->tex[s]) ? HLE_DRAW_ORD_XA(s) : 0;
     }
     /* a filter's pass: one quad into a target no larger than what it taps;
      * a source that stays at the scale (the frame) is read by its taps from
@@ -5636,6 +6044,31 @@ static bool vb_realign(HleCmdDraw *d, unsigned b, const uint8_t *src, uint32_t f
     return true;
 }
 
+/* A draw's vertices gathered (draw_arrays): vertex v - lo named this draw
+ * (stamp == the generation), its place among them, and the places' vertices */
+static uint32_t g_gat_gen, g_gat_stamp[0x10000], g_gat_vert[0x10000];
+static uint16_t g_gat_place[0x10000];
+
+/* The vertices the n indices name (lo their lowest), in the order first
+ * named: g_gat_vert, each one's place in g_gat_place. Their count. */
+static uint32_t gather_named(uint32_t n, uint32_t lo)
+{
+    if (++g_gat_gen == 0) {
+        memset(g_gat_stamp, 0, sizeof(g_gat_stamp));
+        g_gat_gen = 1;
+    }
+    uint32_t nu = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t v = g_pd.idx[i] - lo;
+        if (g_gat_stamp[v] != g_gat_gen) {
+            g_gat_stamp[v] = g_gat_gen;
+            g_gat_place[v] = (uint16_t)nu;
+            g_gat_vert[nu++] = v;
+        }
+    }
+    return nu;
+}
+
 /* The vertex arrays the indices reach, read in place or copied to the
  * arena, the indices converted for the primitive and rebased. */
 static void draw_arrays(void)
@@ -5690,6 +6123,25 @@ static void draw_arrays(void)
         end[b] = MAX(end[b], pa - base[b] + attr_bytes(fmt));
         d.attr[a] = (fmt & 0xFF) | b << 8 | (pa - base[b]) << 16;
     }
+    /* Few indices over a long run of vertices: the vertices they name
+     * gathered, not the run. World Racing draws its scenery as triangle
+     * lists of a few dozen indices over 20000 and more vertices of one
+     * buffer: ~650 KB copied for each, 16 GB a second, and the decoder held
+     * the frame rate (20 to 45 fps on the reporters' PCs, #703). Each vertex
+     * whole (a binding's attributes within its stride), none moved for
+     * alignment (vb_realign), no strips joined, and not under the fog a
+     * program finds left (vk/draw.c reads it by the vertex's place in the
+     * run). */
+    bool gat = !joined && !g_fogc.on && hi - lo + 1 > 4 * n + 256;
+    for (unsigned b = 0; b < d.nbind && gat; b++) {
+#ifdef XBASED_DOZEN
+        const bool realign = hle_quirk(HLE_QUIRK_VB_ALIGN | HLE_QUIRK_VB_ALIGN4) && vb_misaligned(&d, b, base[b]);
+#else
+        const bool realign = hle_quirk(HLE_QUIRK_VB_ALIGN) && vb_misaligned(&d, b, base[b]);
+#endif
+        gat = !realign && end[b] <= d.bind_stride[b];
+    }
+    const uint32_t nu = gat ? gather_named(n, lo) : 0;
     for (unsigned b = 0; b < d.nbind; b++) {
         uint32_t st = d.bind_stride[b], from, len;
         if (!hle_vimm_span(base[b], st, lo, hi, end[b], hle_ram_size(), &from, &len)) {
@@ -5711,7 +6163,7 @@ static void draw_arrays(void)
             continue;
         }
         uint8_t *dst;
-        uint32_t off = src ? arena(len, &dst) : HLE_ARENA_FULL;
+        uint32_t off = src ? arena(gat && st ? nu * st : len, &dst) : HLE_ARENA_FULL;
         if (off == HLE_ARENA_FULL) {
             skip(SK_DRAW_ARRAYS_ARENA);
             return;
@@ -5719,11 +6171,20 @@ static void draw_arrays(void)
         if (recopied(from, len)) {
             hle_barrier_arm_copied(from, len);
         }
-        memcpy(dst, src, len);
+        if (gat && st) {
+            for (uint32_t u = 0; u < nu; u++) {
+                const uint32_t o = g_gat_vert[u] * st;
+                memcpy(dst + (size_t)u * st, src + o, MIN(st, len - o));
+            }
+        } else {
+            memcpy(dst, src, len);
+        }
         d.bind_off[b] = off;
         g_pd.vb_copied++;
         bool pos = ((R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 4) & 0xF) && ((d.attr[0] >> 8) & 0xFF) == b;
-        vbrace(from, len, st, pos ? (int)(d.attr[0] >> 16) : -1, dst);
+        if (!gat || !st) {
+            vbrace(from, len, st, pos ? (int)(d.attr[0] >> 16) : -1, dst);
+        }
     }
     uint32_t pt = g_pd.prim;
 #ifdef XBASED_DOZEN
@@ -5772,7 +6233,7 @@ static void draw_arrays(void)
         pt == HLE_PT_QUADSTRIP_EDGES) {
 #endif
         for (uint32_t i = 0; i < n; i++) {
-            g_pd.idx16[i] = (uint16_t)(g_pd.idx[i] - lo);
+            g_pd.idx16[i] = gat ? g_gat_place[g_pd.idx[i] - lo] : (uint16_t)(g_pd.idx[i] - lo);
         }
         hle_draw_prim_indices(pt, g_pd.idx16, n, 0, (uint16_t *)ib);
     } else if (joined) {
@@ -5781,6 +6242,11 @@ static void draw_arrays(void)
             o[i] = g_pd.idx[i] == JOIN_SEP ? 0xFFFFu : (uint16_t)(g_pd.idx[i] - lo);
         }
         d.restart = 1;
+    } else if (gat) {
+        uint16_t *o = (uint16_t *)ib;
+        for (uint32_t i = 0; i < n; i++) {
+            o[i] = g_gat_place[g_pd.idx[i] - lo];
+        }
     } else {
         uint16_t *o = (uint16_t *)ib;
         for (uint32_t i = 0; i < n; i++) {
@@ -5963,6 +6429,8 @@ static void draw_prim(void)
     }
     if ((R(NV097_SET_TRANSFORM_EXECUTION_MODE) & 3) == 2) {
         fogc_after(n, vsize);
+    } else if (g_fogc.on && R(0x02A4)) {        /* SET_FOG_ENABLE */
+        fogc_after_ff(n, vsize);
     }
     hle_draw_arena_hold(false);
 }
@@ -6500,6 +6968,8 @@ static struct {
     bool store_ask;                     /* coh_land for the guest's store into the target's
                                            memory (coh_serve): its bytes on hot edge pages
                                            stay (vk/timeline.c land_edges) */
+    uint32_t over_pa, over_len;         /* coh_land for a new target over it (coh_land_over):
+                                           those but the new one's stay too */
 } g_coh;
 
 /* A colour target the coherence keeps: its bytes in memory */
@@ -6813,7 +7283,7 @@ static uint64_t coh_land(PbObj *o)
         hle_barrier_arm_keep(o->d.pa, len, v);
         hle_fe_commit();
         queued = hle_tl_land_swz(v, fb - 1, o->d.pa, o->d.w, o->d.h, fi->bpp / 8, coh_landed, token,
-                                 g_coh.store_ask);
+                                 g_coh.store_ask || g_coh.over_len, g_coh.over_pa, g_coh.over_len);
     } else {
         rb->pa = o->d.pa;
         rb->pitch = lpitch;
@@ -6829,7 +7299,7 @@ static uint64_t coh_land(PbObj *o)
                     o->d.pa, o->d.w, o->d.h, clen / lpitch);
         }
         rb->rows = clen / lpitch;
-        hle_res_rb_land(rb, fb, clen, v, g_coh.store_ask);
+        hle_res_rb_land(rb, fb, clen, v, g_coh.store_ask || g_coh.over_len, g_coh.over_pa, g_coh.over_len);
         hle_barrier_arm_keep(o->d.pa, len, v);
         hle_fe_commit();
         queued = hle_tl_land_note(v, coh_landed, token);
@@ -7235,7 +7705,14 @@ static void coh_upload_swz(PbObj *o, uint32_t len)
  * keying left the edges it had bled into that red opaque around it. As
  * coh_serve: the image of the newest writer among the targets the coherence
  * keeps; the old paths' writebacks in flight there (a small view's, one the
- * CPU used) land before it. */
+ * CPU used) land before it. Of the older image, the bytes past o's memory on
+ * hot edge pages (unguarded, the guest's stores there unseen) stay as they
+ * are: o needs none of them, and that memory may be the guest's own again.
+ * Conker: Live and Reloaded gives its 32 x 32 targets back to a heap of its
+ * own and takes new ones from it; a new one's first draw landed an old
+ * target's image whole, over the heap header the game had just written
+ * between two new targets, and the next allocation there crashed into the
+ * title's handlers, which reboot it in the middle of a match (#653). */
 static void coh_land_over(const PbObj *o, uint32_t len)
 {
     PbObj *best = NULL;
@@ -7247,7 +7724,10 @@ static void coh_land_over(const PbObj *o, uint32_t len)
             best = x;
         }
     }
+    g_coh.over_pa = o->d.pa;
+    g_coh.over_len = len;
     uint64_t v = best ? coh_land(best) : 0;
+    g_coh.over_len = 0;
     const uint64_t done = hle_tl_completed();
     for (unsigned i = 0; i < WB_NOTES; i++) {
         if (g_wbn[i].v > done && g_wbn[i].pa < o->d.pa + len && o->d.pa < g_wbn[i].pa + g_wbn[i].len) {
@@ -7286,11 +7766,22 @@ static void vb_drawn_mark(uint32_t pa, uint32_t len)
  * since. */
 static uint64_t vb_land_depth(PbObj *x)
 {
-    if ((x->d.xfmt != HLE_XFMT_D24S8 && x->d.xfmt != HLE_XFMT_LIN_D24S8) || x == g_pd.ds_obj || obj_freed(x)) {
+    if ((x->d.xfmt != HLE_XFMT_D24S8 && x->d.xfmt != HLE_XFMT_LIN_D24S8) || x == g_pd.ds_obj) {
         return 0;
     }
     if (x->z_landed == x->written) {
         return 0;                           /* this write landed already, or the memory was newer */
+    }
+    /* A freed one is taken as landed for this write: obj_freed counts every
+     * page of the buffer, vb_land asks each depth buffer over the memory at
+     * each vertex array read there, and Project Gotham Racing reads its
+     * vertices from memory where buffers it freed were, a quarter of the
+     * decoder's time in that count once a race had started (#627). Its
+     * frees are counted again only as it's made or named a colour target
+     * (obj_owns), and its image lands nowhere till its next write then. */
+    if (obj_freed(x)) {
+        x->z_landed = x->written;
+        return 0;
     }
     x->z_vread = true;
     if (g_pd.swaps - x->used > 1 || (x->z_sum_ok && z_inner_sum(x) != x->z_sum)) {
@@ -7318,7 +7809,7 @@ static uint64_t vb_land_depth(PbObj *x)
     rb->pitch = pitch;
     rb->arena_off = HLE_RB_DIRECT;
     rb->rows = x->d.h;
-    hle_res_rb_land(rb, fb, len, v, false);
+    hle_res_rb_land(rb, fb, len, v, false, 0, 0);
     hle_barrier_arm(x->d.pa, len, v);
     hle_fe_commit();
     wb_note(x->d.pa, len, v);
@@ -7637,6 +8128,7 @@ void hle_pbd_restored(void)
      * draw) */
     hle_barrier_set_stale(0, 0, NULL);
     coh_reset();
+    g_pd.za_rt = g_pd.za_ds = 0;            /* (zalias: the loaded state's stencil is the depth image's) */
 }
 
 _Static_assert(sizeof(((HlePbdState *)0)->pmem) == sizeof(g_pd.pmem), "pmem");

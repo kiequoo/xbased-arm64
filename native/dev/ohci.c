@@ -20,6 +20,10 @@
  */
 #include <stdio.h>
 #include "native/dev/usb.h"
+#include "native/arcade/baseboard.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/jvs.h"
+#include "native/arcade/profiles.h"
 #include "native/core/irq.h"
 #include "native/core/mmio.h"
 #include "native/core/vm.h"
@@ -149,7 +153,23 @@ static bool g_trace; /* NC_TRACE_USB: every transfer but NAKed polls */
 static const unsigned k_port_map[4] = {3, 4, 1, 2};
 static NcUsbDev *g_pad_hub[4];
 static bool g_front_hub;
+static bool g_chihiro;                  /* a Chihiro's base board on the ports, no controllers */
 static bool g_ready;                    /* nc_dev_ohci_init done */
+
+/* The devices a title finds as its USB stack starts answer their control
+ * reads late: from the first start after a controller reset (XInitDevices)
+ * they NAK them for BOOT_HOLD_NS, as if still powering up. The stack waits
+ * its own fixed times (100 ms per connection, the resets) and the devices
+ * here answer at once, so a controller was ready 300 ms after XInitDevices;
+ * on the console the XDK gives enumeration "on the order of a second", and a
+ * title's first XGetDevices usually misses it. Call of Duty: Finest Hour
+ * opens the controllers that call finds before it set up what reading them
+ * needs (#725): its first frame came in time on a fast PC, not on the Xbox.
+ * NAK is a device's own answer, so the stack stays busy enumerating
+ * (XGetDeviceEnumerationStatus) and its transfers wait 5 s before failing. */
+#define BOOT_HOLD_NS 600000000ull
+static bool g_hold_armed;               /* a reset since the stack last started */
+static uint64_t g_hold_until;           /* control reads NAK until then */
 static int g_early_mask = -1;           /* nc_dev_ohci_set_pads before it: the boot's */
 
 static uint64_t now_ns(void)
@@ -232,6 +252,7 @@ static void roothub_reset(Ohci *o)
 
 static void soft_reset(Ohci *o)
 {
+    g_hold_armed = !g_chihiro;          /* a Chihiro's base board answers at once */
     o->ctl = (o->ctl & CTL_IR) | HCFS_SUSPEND;
     o->status = 0;
     o->intr_status = 0;
@@ -374,6 +395,8 @@ static bool service_td(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
     int r;
     if (!d) {
         r = -100;
+    } else if (ep == 0 && pid == PID_IN && g_hold_until && now_ns() < g_hold_until) {
+        r = NC_USB_NAK;                     /* still powering up (BOOT_HOLD_NS) */
     } else if (ep == 0) {
         r = pid == PID_SETUP ? (len == 8 ? nc_usb_setup(d, buf) : NC_USB_STALL)
           : pid == PID_IN    ? nc_usb_ep0_in(d, buf, (int)len)
@@ -725,6 +748,12 @@ static void ohci_write(void *opaque, uint32_t off, uint64_t value, unsigned size
             nc_log("xbased-native-usb", "ohci: state %u -> %u", old >> 6, (v & CTL_HCFS) >> 6);
             if ((v & CTL_HCFS) == HCFS_OPERATIONAL) {
                 o->frame_t0_ns = now_ns();
+                if (g_hold_armed) {
+                    g_hold_armed = false;
+                    g_hold_until = o->frame_t0_ns + BOOT_HOLD_NS;
+                    nc_log("xbased-native-usb", "ohci: devices answer in %llu ms, as they power up",
+                           BOOT_HOLD_NS / 1000000ull);
+                }
                 pthread_cond_signal(&o->run);
             }
         }
@@ -816,6 +845,18 @@ void nc_dev_ohci_init(struct NcVm *vm)
     NcUsbDev *front = front_hub && players ? nc_usb_hub_new(4) : NULL;
     const char *voice = getenv("NC_VOICE");
     const char *mu = getenv("NC_MU");
+    g_chihiro = nc_chihiro_on();
+    if (g_chihiro) {
+        /* a Chihiro: its base board's two controllers on root ports 1 and 2,
+         * the players' controls behind the first (its JVS I/O board) */
+        const NcChihiroBootId *id = nc_chihiro_game();
+        const NcArcGame *g = id ? nc_arc_game_boot(id->game_id) : NULL;
+        nc_jvs_start(g);
+        o->dev[0] = nc_baseboard_jvs_new(vm);
+        o->dev[1] = nc_baseboard_serial_new();
+        mask = 0;
+        players = 0;
+    }
     for (unsigned p = 0; p < 4; p++) {
         g_pad_hub[p] = nc_usb_hub_new(3);
         nc_usb_hub_attach(g_pad_hub[p], 1, nc_xid_gamepad_new(p));
@@ -882,7 +923,7 @@ void nc_dev_ohci_set_pads(unsigned mask)
         pthread_mutex_unlock(&o->lock);
         return;
     }
-    if (g_front_hub) {
+    if (g_front_hub || g_chihiro) {
         pthread_mutex_unlock(&o->lock);
         return;
     }
@@ -930,8 +971,10 @@ bool nc_usb_state_save(NcBuf *b)
             continue;
         }
         nc_rec_put(b, &nc_rec_NcUsbDev, hub);
-        NcUsbHubState hs;
-        nc_usb_hub_state(hub, &hs);
+        NcUsbHubState hs = {0};
+        if (!g_chihiro) {
+            nc_usb_hub_state(hub, &hs);     /* a Chihiro's base board: no ports of its own */
+        }
         nc_rec_put(b, &nc_rec_NcUsbHubState, &hs);
         for (unsigned p = 1; p <= hs.nports; p++) {
             NcUsbDev *c = nc_usb_hub_child(hub, p);
@@ -984,21 +1027,22 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
          * stored fields only (descriptors and callbacks stay) */
         NcUsbDev scratch;
         NcUsbHubState hs = {0};
+        NcUsbDev *const as_hub = g_chihiro ? NULL : hub;    /* a Chihiro's base board isn't one */
         nc_rec_get(r, &nc_rec_NcUsbDev, hub ? hub : &scratch, v);
         nc_rec_get(r, &nc_rec_NcUsbHubState, &hs, v);
         if (hs.nports > 4 || !dev_fits(hub ? hub : &scratch)) {
             pthread_mutex_unlock(&o->lock);
             return false;
         }
-        if (hub) {
-            nc_usb_hub_state_set(hub, &hs);
-        } else {
+        if (as_hub) {
+            nc_usb_hub_state_set(as_hub, &hs);
+        } else if (!hub) {
             /* unplugged since: the guest sees it go */
             o->port[i] = (o->port[i] & ~(PORT_CCS | PORT_PES | PORT_LSDA)) | PORT_CSC;
             changes++;
         }
         for (unsigned p = 1; p <= hs.nports; p++) {
-            NcUsbDev *c = hub ? nc_usb_hub_child(hub, p) : NULL;
+            NcUsbDev *c = as_hub ? nc_usb_hub_child(as_hub, p) : NULL;
             const bool had = nc_rd_u8(r);
             if (had) {
                 nc_rec_get(r, &nc_rec_NcUsbDev, c ? c : &scratch, v);
@@ -1007,8 +1051,8 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
                     return false;
                 }
             }
-            if (hub && had != (c != NULL)) {
-                nc_usb_hub_port_changed(hub, p);    /* plugged in or out since */
+            if (as_hub && had != (c != NULL)) {
+                nc_usb_hub_port_changed(as_hub, p);     /* plugged in or out since */
                 changes++;
             }
         }
@@ -1030,6 +1074,8 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
     o->irq = !((o->intr & INT_MIE) && (o->intr_status & o->intr & ~INT_MIE));
     update_irq(o);                          /* the line as the registers say, set either way */
     o->frame_t0_ns = now_ns();
+    g_hold_armed = false;                   /* the state's stack is past its start */
+    g_hold_until = 0;
     pthread_cond_broadcast(&o->run);
     pthread_mutex_unlock(&o->lock);
     return !r->fail;

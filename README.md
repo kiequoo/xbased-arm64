@@ -14,7 +14,13 @@
 </p>
 
 <p align="center">
-  <b>New</b> · xbased now runs on the Xbox Series X and Series S in Developer Mode
+  <b>New in 1.3.0</b> · xbased now plays Sega Chihiro arcade games, and it supports steering wheels,
+  light guns and the Steel Battalion controller
+  (<a href="https://github.com/crazyriddler/xbased/issues/638">announcement</a>).
+</p>
+
+<p align="center">
+  xbased also runs on the Xbox Series X and Series S in Developer Mode
   (<a href="https://github.com/crazyriddler/xbased/issues/570">announcement</a>, <a href="docs/XBOX.md">install guide</a>).
 </p>
 
@@ -70,7 +76,8 @@ https://github.com/user-attachments/assets/bf62adff-002a-4dc6-9b28-eee775181646
 ---
 
 **xbased** plays original Xbox games on a PC, and on an Xbox Series X|S in
-Developer Mode. It reimplements the Xbox kernel
+Developer Mode. It also plays Sega Chihiro arcade games, from the arcade
+board Sega built on the Xbox. It reimplements the Xbox kernel
 and renders the NV2A graphics at a high level on Vulkan, the MCPX audio is
 emulated accurately, and everything runs from a dashboard of its own made to
 feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
@@ -79,15 +86,17 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.2.33-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Linux** (x86-64) | `xbased-1.2.33-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.2.33-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.3.6-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Linux** (x86-64) | `xbased-1.3.6-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.3.6-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
 You can get all three from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
 You'll need a graphics card with Vulkan 1.1 or newer (1.3 works best), a CPU
 with SSE4.1 and your own game images (ISO or XISO) dumped from discs you own.
-xbased doesn't include any copyrighted Xbox software. On the Xbox you need the
+A Chihiro game needs its GD-ROM dump (cue, gdi or CHD) with the game's MAME
+zip beside it, or the game's extracted folder.
+xbased doesn't include any copyrighted Xbox or Sega software. On the Xbox you need the
 console in Developer Mode and a USB drive for your games.
 
 ## Features
@@ -129,6 +138,9 @@ console in Developer Mode and a USB drive for your games.
   The View button or V switches between them.
 - Favorites and the games you played last come first, and you can turn off
   either one.
+- Time played and last played show on each game. They're kept with your
+  favorites, hidden games and names in `playtime.txt`, next to `xbased.ini`,
+  so a copy of that file backs them up.
 - Each game has its own page where you can play, load a state, change its
   settings, patches and controls, rename it, pick your own cover, hide it or
   make a **desktop shortcut** that starts it straight away. That's handy for
@@ -137,6 +149,10 @@ console in Developer Mode and a USB drive for your games.
   `createcd`).
 - A folder with a game's `default.xbe` and its files plays like the disc and
   shows up in the library like an image.
+- With a PC drive that can read Xbox discs (the ones [GDOX](https://gdox.korze.org)
+  supports) your original disc shows up first in Games. You can play it from
+  the drive or copy it to your games folder as an XISO, checked once it's
+  written. It's experimental and it isn't in the Xbox version.
 - The memory manager shows your games' saves with their icons, and lets you
   export, import and delete them.
 - It can bring in your saves from xemu and sign them again so the games accept
@@ -202,8 +218,8 @@ console in Developer Mode and a USB drive for your games.
 - Every game gets **10 save state slots**, each with a picture of where you
   saved.
 - The in-game menu opens with F1, or with **Back + Start** or the **Guide**
-  button on a gamepad. From there you can use states, settings and controls,
-  the game's own controls too, restart the game or go back to the dashboard.
+  button on a gamepad. From there you can use states, change the game's own
+  settings and controls, restart the game or go back to the dashboard.
   A game started from a shortcut or a front end goes back to the dashboard
   as well.
 - F5 saves a quick state and F8 loads it. Tab is fast forward, F2 pauses,
@@ -215,8 +231,8 @@ console in Developer Mode and a USB drive for your games.
 <td valign="top">
 
 ### Controls, online, languages
-- There are **4 controller ports**, each set to Automatic, any gamepad or the
-  keyboard. You can remap every button, for each game too, and set the dead
+- There are **4 controller ports**, each set to Automatic, any gamepad, a
+  steering wheel or the keyboard. You can remap every button, for each game too, and set the dead
   zone and vibration. A Nintendo layout swaps A with B and X with Y
   everywhere, for controllers that have A on the right.
 - Player 1's mouse can move the left or right stick. You click the game to
@@ -240,6 +256,37 @@ console in Developer Mode and a USB drive for your games.
   replacement, or XLink Kai, and over System Link on your network.
 - The interface comes in 11 languages and starts in your system's. Games
   start in your language too, or in English when the disc doesn't have it.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### Sega Chihiro arcade
+- Sega's Chihiro arcade board is built on the Xbox, and xbased plays its
+  games. The House of the Dead III, Crazy Taxi High Roller, Virtua Cop 3,
+  OutRun 2, OutRun 2 Special Tours, Ollie King, Wangan Midnight Maximum
+  Tune, Maximum Tune 2 and Ghost Squad all play.
+- A GD-ROM dump (cue, gdi or CHD) plays with the game's MAME zip beside
+  it, and an extracted game folder plays as it is.
+- They run on free play and Back puts in a coin. Test and Service are in
+  the game menu.
+- Maximum Tune's cards are saved as files, and savestates work too.
+
+</td>
+<td valign="top">
+
+### Wheels, light guns and more
+- **Steering wheels.** Any wheel your PC sees works, with its own page
+  for the buttons, the pedals and how far it turns. The Chihiro racers
+  drive a force feedback wheel.
+- **Light guns.** They work with the mouse or with a controller. The
+  House of the Dead III and the Chihiro gun games pick the light gun on
+  their own.
+- **Steel Battalion's controller.** Its big panel shows up on screen with
+  Back, and the keyboard and the controller do the rest.
+- Console sees, in Controls, plugs a controller, a wheel, a light gun or
+  a Steel Battalion controller into any port, for all games or for one.
 
 </td>
 </tr>
@@ -274,6 +321,10 @@ console in Developer Mode and a USB drive for your games.
 </tr>
 </table>
 
+<p align="center"><img src="docs/media/chihiro.jpg" alt="Sega Chihiro games" width="100%"><br><sub>Sega Chihiro arcade games</sub></p>
+
+<p align="center"><img src="docs/media/accessories.jpg" alt="Wheels, light guns and Steel Battalion" width="100%"><br><sub>Steering wheels, light guns and the Steel Battalion controller</sub></p>
+
 <p align="center"><img src="docs/media/ultrawide.jpg" alt="Ultrawide" width="100%"><br><sub>The dashboard on a 21:9 screen</sub></p>
 
 ## Getting started
@@ -293,7 +344,7 @@ You can also start a game from the command line with
 `xbased <image.iso, .chd or a game's folder> [options]`. The options are the
 same lines the settings files use (`scale=2`, `uncap`, `crt=2`,
 `fullscreen=0`, `mod=<patch>`...). On Windows the settings are kept beside the
-executable, in `xbased.ini` for all games and `games/<TITLE ID>.<version>.ini`
+executable, in `xbased.ini` for all games and `settings/<TITLE ID>.<version>.ini`
 for each one. On Linux they're in `~/.local/share/xbased/`, and on the Xbox
 in the app's own storage on the console.
 
@@ -367,6 +418,8 @@ xbased builds with clang and CMake on Windows (MSYS2 CLANG64) and on Linux.
   and DOLLS, and the CRT beam simulator by Mark Rejhon of
   [Blur Busters](https://blurbusters.com) and Timothy Lottes (MIT). Each one's
   terms are in [shaders/README.md](shaders/README.md).
+- Discs in a PC drive are read with [GDOX](https://gdox.korze.org)'s drive
+  code (CC0).
 - SDL3, Zydis, libslirp, libchdr, xxHash, volk, Vulkan Memory Allocator, glslang,
   SPIRV-Reflect and the other components are listed in [LICENSE](LICENSE).
 - On the Xbox, [SDL3-uwp](https://github.com/XboxEmulationHub/SDL3-uwp) runs
@@ -401,6 +454,17 @@ here thanks to them.
 - **[P1Login](https://github.com/P1Login)**, for testing on AMD hardware, for
   the logs and workarounds shared with other users, and for the help across
   many issues.
+- **[linkmendez](https://github.com/linkmendez)**,
+  **[RetroGamingX](https://github.com/RetroGamingX)**,
+  **[JasonFyre2k](https://github.com/JasonFyre2k)**,
+  **[osricen](https://github.com/osricen)**,
+  **[GoodWall533](https://github.com/GoodWall533)**,
+  **[Adad-G](https://github.com/Adad-G)**,
+  **[ehw](https://github.com/ehw)**,
+  **[Jakster-1](https://github.com/Jakster-1)** and
+  **[rizaumami](https://github.com/rizaumami)**, for reporting issues week
+  after week with their logs and pictures, trying the fixes and helping other
+  users in their threads.
 - Everyone who reports issues, tests games and shares saves and logs. That's
   how the games on the list got fixed.
 

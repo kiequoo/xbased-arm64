@@ -27,7 +27,12 @@ bool dash_uwp_go(const char **path, const char **extra);
  * menu was up, CLOSE its Quit xbased (Interface > Quit from a game: Close
  * xbased, ui.quit=exit). */
 enum { DASH_INGAME_RESUME, DASH_INGAME_SAVE, DASH_INGAME_LOAD, DASH_INGAME_RESTART, DASH_INGAME_QUIT,
-       DASH_INGAME_EXIT, DASH_INGAME_CLOSE };
+       DASH_INGAME_EXIT, DASH_INGAME_CLOSE,
+       /* an arcade game's: its cabinet's Test button (the service menu),
+        * its Service button, pressed as the game resumes; player 1's card
+        * put in its reader or taken out, Test and Service together (what
+        * leaves the input tests of a game's test mode) */
+       DASH_INGAME_TEST, DASH_INGAME_SERVICE, DASH_INGAME_CARD, DASH_INGAME_TEST_SERVICE };
 /* The exit code of a game closing xbased: the dashboard it came from (one
  * waiting for it) closes too */
 #define DASH_EXIT_CLOSE 88
@@ -47,6 +52,10 @@ void dash_set_pump_hook(void (*pump)(void));
 void dash_set_front_hook(bool (*front)(void));
 /* A notice the in-game menu shows as it next opens (a controller gone). */
 void dash_ingame_notice(const char *msg);
+/* The game's disc is in a drive, read in place (#606): its disc speed is
+ * the drive's (Game settings say so, greyed). */
+void dash_set_real_drive(bool on);
+bool dash_real_drive(void);
 int dash_ingame(SDL_Window *win, const char *key, const char *title, const char *frame_bmp, int *slot,
                 void (*live)(const struct Config *global, const struct Config *game));
 #ifdef XBASED_UWP

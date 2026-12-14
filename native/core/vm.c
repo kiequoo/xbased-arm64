@@ -640,6 +640,24 @@ static bool relocate(NcVm *vm, uint32_t q, uint32_t to)
     return true;
 }
 
+uint32_t nc_vm_settle_low(NcVm *vm, uint32_t pa)
+{
+    const uint32_t q = pa / NC_PAGE;
+    if (pa >= vm->ram_size || !movable(vm, q)) {
+        return pa;
+    }
+    for (const uint8_t *u = vm->page_used, *f = memchr(u, 0, q); f; f = memchr(f + 1, 0, (size_t)(u + q - f - 1))) {
+        const uint32_t to = (uint32_t)(f - u);
+        if (takes_move(vm, to)) {
+            return relocate(vm, q, to) ? to * NC_PAGE : pa;
+        }
+        if (to + 1 >= q) {
+            break;
+        }
+    }
+    return pa;
+}
+
 /* movable, or only known (its address went out, no lock on it): the last
  * resort's (nc_vm_alloc_phys_compact_known) */
 static bool movable_known(const NcVm *vm, uint32_t p)

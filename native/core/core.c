@@ -2,6 +2,7 @@
  * xbased native core — boot and run a title.
  */
 #include "native/core/core.h"
+#include "native/arcade/chihiro.h"
 
 void (*nc_crash_hook)(void);
 #include "native/dev/dev.h"
@@ -26,6 +27,7 @@ static NcThread *g_boot;
 static bool g_relaunch;
 static bool g_dashboard;        /* boot the dashboard (nc_core_set_dashboard) */
 static char g_loadstate[512];   /* boot into this savestate (nc_core_set_loadstate) */
+static char g_boot_xbe[NC_LAUNCH_PAGE]; /* the disc's program to boot (nc_core_set_xbe; "": default.xbe) */
 static bool g_loaded;
 
 void nc_core_set_relaunch(bool on)
@@ -36,6 +38,23 @@ void nc_core_set_relaunch(bool on)
 void nc_core_set_dashboard(bool on)
 {
     g_dashboard = on;
+}
+
+void nc_core_set_xbe(const char *name)
+{
+    /* a path on the disc, either slash, with or without the leading one */
+    g_boot_xbe[0] = 0;
+    while (name && (*name == '\\' || *name == '/')) {
+        name++;
+    }
+    if (!name || !name[0] || !strcasecmp(name, "default.xbe") || strstr(name, "..") ||
+        strlen(name) + 2 > sizeof(g_boot_xbe)) {
+        return;
+    }
+    snprintf(g_boot_xbe, sizeof(g_boot_xbe), "\\%s", name);
+    for (char *p = g_boot_xbe; *p; p++) {
+        *p = *p == '/' ? '\\' : *p;
+    }
 }
 
 void nc_core_set_loadstate(const char *path)
@@ -97,6 +116,39 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
     return true;
 }
 
+/* Dead or Alive Ultimate's discs say which game each one is with a file
+ * named after it, doa1.txt on DOA1's disc and doa2.txt on DOA2's, and the
+ * games go by it: DOA1 hands over to DOA2 when it finds doa2.txt (after the
+ * arcade), DOA2 sends you back to DOA1 only when it finds doa1.txt. A game
+ * started from the other's disc (the game screen's rows for the disc's
+ * programs, #632) sees the disc as its own: the other's file under its name,
+ * for the run and the runs it relaunches (xbe= goes on with them), or a
+ * savestate's by the program it ran (#661). */
+static void disc_as_own(NcDisc *disc)
+{
+    static const struct {
+        const char *xbe, *mine, *other;
+    } k_marks[] = {
+        {"Doa1.xbe", "doa1.txt", "doa2.txt"},
+        {"DOA2.xbe", "doa2.txt", "doa1.txt"},
+    };
+    static const char cd[] = "\\Device\\CdRom0\\";
+    static NcStateInfo info;
+    const char *xbe = g_boot_xbe[0] ? g_boot_xbe + 1 : NULL;
+    if (!xbe && g_loadstate[0] && nc_state_read_info(g_loadstate, &info) &&
+        !strncasecmp(info.xbe_path, cd, sizeof(cd) - 1)) {
+        xbe = info.xbe_path + sizeof(cd) - 1;
+    }
+    for (size_t i = 0; xbe && i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
+        NcDiscFile f;
+        if (!strcasecmp(xbe, k_marks[i].xbe) && !nc_disc_find(disc, k_marks[i].mine, &f) &&
+            nc_disc_overlay_rename(disc, k_marks[i].other, k_marks[i].mine)) {
+            nc_log("xbased-native", "%s on the other game's disc: its %s is %s, as on the game's own disc", xbe,
+                   k_marks[i].other, k_marks[i].mine);
+        }
+    }
+}
+
 /* The title can't start: why, for the front end's message (NC_FATAL_BOOT). */
 static bool boot_failed(const char *why)
 {
@@ -119,7 +171,30 @@ bool nc_core_boot(NcCore *c, int disc_fd)
      * first mission ("out of physical memory", then a write to 0). */
     const char *mb = getenv("NC_RAM_MB");
     uint32_t ram = mb && atoi(mb) == 128 ? 128u << 20 : NC_RAM_RETAIL;
+    /* A Sega Chihiro game (its boot.id at the disc's root): the machine's
+     * 128 MiB and its media board, the program the boot.id names */
+    NcChihiroBootId arcade;
+    bool chihiro = false;
     if (disc_fd >= 0 && !g_dashboard) {
+        NcDisc d;
+        memset(&d, 0, sizeof(d));
+        const int fd = dup(disc_fd);
+        NcDiscFile f;
+        uint8_t b[NC_CHIHIRO_BOOTID_SIZE];
+        if (fd >= 0 && nc_disc_open(&d, fd)) {
+            chihiro = nc_disc_find(&d, "boot.id", &f) && f.size <= sizeof(b) &&
+                      nc_disc_read(&d, &f, 0, b, f.size) && nc_chihiro_bootid(b, f.size, &arcade);
+            nc_disc_close(&d);
+        } else if (fd >= 0) {
+            close(fd);
+        }
+    }
+    nc_wheel_force_off();       /* (a Chihiro's wheel motor from the game before) */
+    if (chihiro) {
+        nc_chihiro_start(&arcade);
+        ram = 128u << 20;
+    }
+    if (disc_fd >= 0 && !g_dashboard && !chihiro) {
         NcDisc d;
         memset(&d, 0, sizeof(d));
         const int fd = dup(disc_fd);
@@ -172,7 +247,11 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             close(disc_fd);
             return boot_failed("The game's file isn't an Xbox disc image.");
         }
+        if (!chihiro && !g_dashboard) {
+            disc_as_own(&c->disc);      /* (before the mods: one of theirs at the same path wins) */
+        }
         nc_mods_install(&c->disc);      /* the mods' files and XBE patches, the cheats */
+        nc_disc_overlay_seal(&c->disc); /* (the mods' seal it; without any, what disc_as_own added) */
     } else if (!g_dashboard && !g_loadstate[0]) {
         return boot_failed("The game's file can't be opened.");
     }
@@ -181,6 +260,17 @@ bool nc_core_boot(NcCore *c, int disc_fd)
     static uint8_t page[NC_LAUNCH_PAGE];
     bool have_page = false;
     char xbe_path[NC_LAUNCH_PAGE] = "\\default.xbe";
+    if (g_boot_xbe[0] && !chihiro && !g_dashboard) {
+        /* another of the disc's programs, as a launcher on it starts them
+         * (Dead or Alive Ultimate's two games on either disc, #632) */
+        snprintf(xbe_path, sizeof(xbe_path), "%s", g_boot_xbe);
+        snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "\\Device\\CdRom0%s", xbe_path);
+        nc_log("xbased-native", "booting the disc's %s", xbe_path);
+    }
+    if (chihiro) {
+        snprintf(xbe_path, sizeof(xbe_path), "%s%s", arcade.exe[0] == '\\' ? "" : "\\", arcade.exe);
+        snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "\\Device\\CdRom0%s", xbe_path);
+    }
     if (g_dashboard) {
         snprintf(xbe_path, sizeof(xbe_path), "%s", NC_DASHBOARD_PATH);
         snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", NC_DASHBOARD_PATH);
@@ -207,6 +297,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         FILE *fp = fopen(file, "rb");
         if (fp) {
             have_page = fread(page, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE;
+            nc_chihiro_set_test_run(have_page && fgetc(fp) == 1);   /* a Chihiro's test mode (ex.c) */
             fclose(fp);
             unlink(file);
         }
@@ -216,8 +307,10 @@ bool nc_core_boot(NcCore *c, int disc_fd)
                    *(const uint32_t *)page);
         } else {
             have_page = false;
-            snprintf(xbe_path, sizeof(xbe_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "\\default.xbe");
-            snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "");
+            if (!g_boot_xbe[0] || g_dashboard) {
+                snprintf(xbe_path, sizeof(xbe_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "\\default.xbe");
+                snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "");
+            }
             nc_log("xbased-native", "relaunch: no launch data page, booting %s", xbe_path);
         }
     }
@@ -241,6 +334,12 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         snprintf(why, sizeof(why), "The game's program (%s) can't be loaded: it's damaged, or xbased doesn't support "
                  "it yet.", name ? name + 1 : xbe_path);
         return boot_failed(why);
+    }
+    if (chihiro) {
+        /* no hard disk to set up (the init flags' 8), as the Chihiro's own
+         * kernel marks its games before they start */
+        const uint32_t flags = c->xbe.info.base + 0x124;
+        nc_vm_wr32(&c->vm, flags, nc_vm_rd32(&c->vm, flags) | 8u);
     }
     nc_kernel_title_loaded(&c->kernel, &c->disc, &c->xbe.file, c->xbe.fd, c->xbe.info.base,
                            c->xbe.info.sizeof_image);
@@ -318,6 +417,9 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         nc_mods_after_load(&c->kernel, c->kernel.image_path);
         g_loaded = true;
     }
+    /* the disc into memory (#696): here, once the title's GPU is up, the
+     * app's progress on the screen meanwhile */
+    nc_disc_load_ram(&c->disc);
     return true;
 }
 
@@ -376,27 +478,41 @@ static uint32_t *g_code_va;     /* per physical page: its VA | 1 while watched, 
 static uint8_t *g_code_hits;
 static uint64_t *g_code_t0;     /* ... the first of its hits within the window (ns) */
 
-static bool code_exec_va(NcKernel *k, uint32_t va)
+/* Phantasy Star Online runs the programs its server sends where it received
+ * them, in its heap, one after the other at the same address: the first
+ * one's translation ran for the next, returned the version the server had
+ * asked for in eax, and the title died at a write to that value + 0x330 on
+ * the way to the lobby (#658). Code a title put in its own memory outside
+ * the XBE is watched as the XBE's is. */
+enum { CODE_NOT, CODE_XBE, CODE_OWN };
+
+static int code_watch_kind(NcKernel *k, uint32_t va)
 {
     const uint32_t base = k->xbe_base;
     if (!base || nc_vm_phys(k->vm, base + 0x120) == UINT32_MAX) {
-        return false;
+        return CODE_NOT;
     }
     const uint32_t nsec = nc_vm_rd32(k->vm, base + 0x11C), secs = nc_vm_rd32(k->vm, base + 0x120);
+    bool in_xbe = false;
     for (uint32_t i = 0; i < nsec && i < 256; i++) {
         const uint32_t o = secs + i * 0x38;
         if (nc_vm_phys(k->vm, o + 0x0C) == UINT32_MAX) {
-            return false;
+            return CODE_NOT;
         }
         const uint32_t flags = nc_vm_rd32(k->vm, o), sva = nc_vm_rd32(k->vm, o + 4), size = nc_vm_rd32(k->vm, o + 8);
-        /* (not a writable one: the XDK's libraries keep their data beside
-         * their code there, D3D's and DSOUND's pages written all the time) */
-        if ((flags & HLE_XBE_SEC_EXECUTABLE) && !(flags & HLE_XBE_SEC_WRITABLE) &&
-            (uint64_t)va + NC_PAGE > sva && va < (uint64_t)sva + size) {
-            return true;
+        if ((uint64_t)va + NC_PAGE > sva && va < (uint64_t)sva + size) {
+            /* (not a writable one: the XDK's libraries keep their data
+             * beside their code there, D3D's and DSOUND's pages written all
+             * the time) */
+            if ((flags & HLE_XBE_SEC_EXECUTABLE) && !(flags & HLE_XBE_SEC_WRITABLE)) {
+                return CODE_XBE;
+            }
+            in_xbe = true;
         }
     }
-    return false;
+    const uint64_t image_end = nc_align_up(base + nc_vm_rd32(k->vm, base + 0x10C), NC_PAGE);
+    /* (the title's half of the address space: no stacks, no kernel) */
+    return !in_xbe && va < 0x80000000u && va >= image_end ? CODE_OWN : CODE_NOT;
 }
 
 static void core_code_page(void *opaque, uint32_t va)
@@ -416,11 +532,17 @@ static void core_code_page(void *opaque, uint32_t va)
         g_code_k = k;
     }
     const uint32_t pg = pa / NC_PAGE;
-    if (g_code_va[pg] == CODE_GIVEN_UP || !code_exec_va(k, va)) {
+    const int kind = g_code_va[pg] == CODE_GIVEN_UP ? CODE_NOT : code_watch_kind(k, va);
+    if (kind == CODE_NOT) {
         return;
     }
     g_code_va[pg] = (va & ~(NC_PAGE - 1)) | 1u;
-    hle_host_mem_test_and_clear(pa & ~(NC_PAGE - 1), NC_PAGE);
+    if (kind == CODE_XBE) {
+        hle_host_mem_test_and_clear(pa & ~(NC_PAGE - 1), NC_PAGE);
+    } else {
+        /* (that it was written kept: the GPU's trackers may hold its data) */
+        hle_host_mem_rearm(pa & ~(NC_PAGE - 1), NC_PAGE);
+    }
 }
 
 void nc_core_code_written(uint32_t pa)
