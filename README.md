@@ -49,7 +49,6 @@
 >
 > **What this fork adds:**
 > - arm64 Linux build target (FEX x86→arm64 CPU backend + SDL3 desktop frontend)
-> - A/B–X/Y glyph swap toggle — relabels on-screen button hints without changing button actions
 > - Controller button icons shown immediately when a controller is detected
 > - EmuDeck-style controller defaults: Select+Start=quit, +R3=menu, +R1=save, +L1=load, +Y=screenshot, +L3=pause, +D-pad Right=fast-forward — all configurable in Settings › Shortcuts alongside a Quit shortcut
 >

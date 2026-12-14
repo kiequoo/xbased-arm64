@@ -10,7 +10,6 @@
 - SIGSEGV/SIGBUS fault handler for arm64 Linux (`native/core/fault_linux_arm64.c`)
 - Cross-compile toolchain for local arm64 builds on x86_64 (`tools/build_local.sh`, `native/cmake/toolchain-cross-aarch64.cmake`)
 - CI: arm64-only AppImage, caching, short SHA as version on PRs/branches, GitHub release on version tags
-- A/B–X/Y glyph swap toggle (Settings > Interface; relabels hints, does not change button actions)
 - Controller button icons shown immediately when a controller is connected
 - EmuDeck-style controller defaults via upstream's configurable hotkey system: Select+Start=quit (`IM_HK_QUIT`, our addition), +R3=menu, +R1=save, +L1=load, +Y=screenshot, +L3=pause, +D-pad Right=fast-forward (turbo moved to a button; R2 is a trigger and can't be a `BACK_WITH` combo); all editable in Settings › Shortcuts with game-button suppression
 
@@ -40,12 +39,6 @@ git push origin v<version>    # triggers CI and GitHub release
 ```
 
 ### Recurring conflict spots
-
-**`native/app/ui/dash.c` — `draw_button_glyph`**
-Our `ui.swapab` A/B–X/Y face-button swap (`which ^ 1`, drawing `k_col[gi]` / `k_pad[gi]`) conflicts with upstream changes to the glyph draw logic. **Always combine both sides, never choose one:**
-- Keep upstream's `which >= 4` wide-key branch for triggers/View button unchanged.
-- In the `else if (D.in.pad)` face-button branch, apply our swap: `const int gi = cfg_bool(&D.global, "ui.swapab", false) ? (which ^ 1) : which;` and use `k_col[gi]` / `k_pad[gi]`.
-- Keep the `static const char *const k_key[4]` declaration (upstream sometimes drops it; it's needed for the keyboard branch below).
 
 **`tools/release/package_linux.sh`**
 Keep our `ARCH=${ARCH:-$(uname -m)}` line and the `aarch64` references throughout; take upstream's `VERSION` default value. Upstream periodically hardens this to `x86_64` only — revert those changes.
@@ -120,7 +113,7 @@ tools/fetch_deps.sh ../deps
 ```bash
 cmake -S native -B ../build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-cmake --build ../build/linux --target hakux
+cmake --build ../build/linux --target xbased
 ```
 
 **arm64 cross-compile** — run this **before every push**, including upstream syncs.
@@ -139,6 +132,7 @@ Requires: `sudo pacman -S aarch64-linux-gnu-gcc aarch64-linux-gnu-glibc aarch64-
 
 AYN Odin 3 running Armada OS: `ssh armada@192.168.68.28`
 AppImage at `~/Applications/xbased.AppImage`
+For a Nintendo face-button layout, use upstream's face-layout setting (`pad.face = nintendo`).
 
 ## Commit style
 
